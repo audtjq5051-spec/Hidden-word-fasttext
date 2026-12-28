@@ -3,7 +3,8 @@ services:
     build:
       context: .
       args:
-        BUILD_VECTORS: "0"   # "1" 로 바꾸면 이미지 빌드 때 벡터까지 구워 넣음 (다운로드 4.5 GB, 수 분 소요)
+        BUILD_VECTORS: "0"   # "1" 로 바꾸면 이미지 빌드 때 벡터까지 구워 넣음 (상위 30만 단어까지 약 250 MB 스트리밍, 1~2분)
+        MAX_WORDS: "300000"
     image: hidden-word-similarity:latest
     container_name: hidden-word-similarity
     ports:
@@ -11,8 +12,8 @@ services:
     environment:
       PORT: "8080"
       DATA_DIR: /app/data
-      MAX_WORDS: "50000"
-      # ./data 에 vectors.npz 가 없을 때 컨테이너 첫 시작에 자동으로 한 번 내려받아 만든다.
+      MAX_WORDS: "300000"
+      # ./data 에 vectors.npy + words.txt 가 없을 때 컨테이너 첫 시작에 자동으로 한 번 만든다.
       # 미리 벡터를 만들어 두려면: docker compose run --rm hidden-word-similarity python prepare_vectors.py
       AUTO_DOWNLOAD: "1"
       # 원하는 경우에만 켜세요 (비워 두면 누구나 접근 가능):

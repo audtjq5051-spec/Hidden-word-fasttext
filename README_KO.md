@@ -2,8 +2,8 @@
 
 **히든 워드(Hidden Word)** 미니앱에서 "이 단어가 비밀 단어와 얼마나 비슷한가?" 를 0~100 점으로 계산할 수 있도록 만든, 배포 가능한 가벼운 REST API 서버입니다.
 
-- Meta 의 공식 **fastText 한국어 크롤 벡터 `cc.ko.300`** (300차원, CC-BY-SA 3.0) 에서 **가장 흔한 한글 단어 상위 50,000개**를 스트리밍으로 추출해 사용합니다.
-- 벡터는 L2 정규화 후 `float16` 으로 저장해 파일 하나 **약 30 MB** (`data/vectors.npz`), 로딩 **1초 미만**, 상시 메모리 **약 200 MB** 안팎.
+- Meta 의 공식 **fastText 한국어 크롤 벡터 `cc.ko.300`** (300차원, CC-BY-SA 3.0) 에서 **가장 흔한 한글 단어 상위 300,000개**를 HTTP 스트리밍으로 추출해 사용합니다. 명사·고유명사·**형용사**·동사 등 한글 음절로만 된 단어(`^[가-힣]{1,12}$`)는 품사를 가리지 않고 모두 담습니다.
+- 벡터는 L2 정규화 후 **`float16`** (단어당 600 B = 300×2)으로 `data/vectors.npy`(**300,000단어 ≈ 172 MiB**)에 저장하고, 서버는 이를 **`mmap_mode='r'` 읽기 전용 매핑**으로 열어 RAM 에 통째로 복사하지 않습니다. 로딩 **1초 미만**, 상주(익명) 메모리 약 **100 MB** 안팎, 전체 단어 스캔(nearest/hint) 순간 최대도 약 **300 MB** 아래 — Render 무료 512 MB 에 여유가 있습니다.
 - Flask + NumPy 만 쓰는 단일 파일 서버(`server.py`), gunicorn 1워커로 실행.
 
 ---
@@ -12,7 +12,7 @@
 
 | 엔드포인트 | 용도 |
 | --- | --- |
-| `GET /health` | 헬스체크 — `{"ok": true, "words": 50000, "dims": 300}` |
+| `GET /health` | 헬스체크 — `{"ok": true, "words": 300000, "dims": 300, "dtype": "float16"}` |
 | `GET /api/word/<word>` | 단어가 사전에 있는지, 빈도 순위(1부터)는 몇인지 |
 | `GET /api/similarity?a=&b=` | 두 단어의 코사인 유사도와 0~100 게임 점수 (히든 워드의 핵심!) |
 | `GET /api/nearest?word=&k=10` | 비밀 단어와 가장 가까운 단어 k개 (힌트·5힌트 자동 공개용) |
@@ -23,7 +23,7 @@
 
 - **cc.ko.300** — fastText 크롤 벡터(Common Crawl + Wikipedia, 한국어, 300차원), `https://dl.fbaipublicfiles.com/fasttext/vectors-crawl/cc.ko.300.vec.gz`
 - 문서: <https://fasttext.cc/docs/en/crawl-vectors.html>
-- 라이선스: **CC-BY-SA 3.0** — 이 벡터에서 파생된 `data/vectors.npz` 도 같은 라이선스를 따릅니다. 배포·서비스 시 출처(Meta fastText `cc.ko.300`, CC-BY-SA 3.0)를 표기하세요.
+- 라이선스: **CC-BY-SA 3.0** — 이 벡터에서 파생된 `data/vectors.npy` 도 같은 라이선스를 따릅니다. 배포·서비스 시 출처(Meta fastText `cc.ko.300`, CC-BY-SA 3.0)를 표기하세요.
 - 이 서버가 만드는 것은 "비슷한 말" 분포 기반 유사도이며, 사전적 동의어 판별과는 다를 수 있습니다(예: 반대말이 같은 문맥에서 자주 쓰여 높게 나올 수 있음 — 게임용 보정 곡선은 아래 참고).
 
 ---
@@ -32,9 +32,9 @@
 
 | 파일 | 설명 |
 | --- | --- |
-| `prepare_vectors.py` | `cc.ko.300.vec.gz` 를 다운로드(또는 `--input` 로컬 파일)해서 한 줄씩 스트리밍 → 상위 N개 한글 단어(`^[가-힣]{1,12}$`)만 L2 정규화 → `data/vectors.npz` 저장 |
+| `prepare_vectors.py` | `cc.ko.300.vec.gz` 를 HTTP 로 스트리밍(또는 `--input` 로컬 파일) → 상위 N개(기본 300,000) 한글 단어(`^[가-힣]{1,12}$`)만 골라 L2 정규화 → `data/vectors.npy`(float16 memmap) + `data/words.txt` + `data/meta.json` 저장. N개를 채우면 스트림을 닫아 앞부분만 받는다 |
 | `server.py` | Flask API 서버 (엔드포인트 6개, CORS, 선택적 `API_KEY`, JSON 오류 처리) |
-| `test_server.py` | 합성 미니 벡터로 전체 기능을 검증하는 자체 테스트(큰 다운로드 없음) |
+| `test_server.py` | 합성 미니 벡터(16차원·61단어, 형용사 8개 포함)로 전체 기능을 검증하고, 300,000×300 float16 합성 행렬로 메모리(RSS) 벤치마크까지 돌리는 자체 테스트(큰 다운로드 없음) |
 | `requirements.txt` | `flask>=3.0`, `numpy>=1.26`, `gunicorn>=21.2` |
 | `Dockerfile` · `docker-entrypoint.sh` | `python:3.11-slim` 컨테이너. 첫 시작 때 벡터가 없으면 자동 준비, `BUILD_VECTORS=1` 이면 빌드 때 구워 넣음 |
 | `docker-compose.yml` | `./data:/app/data` 마운트, `8080:8080` 공개 |
@@ -47,12 +47,12 @@
 
 | 단계 | 디스크 | 메모리 | 시간·네트워크 |
 | --- | --- | --- | --- |
-| **벡터 준비** (`prepare_vectors.py`) | 임시 **약 5 GB** (다운로드 4.5 GB + 결과 30 MB) | 약 100 MB 이하 (스트리밍) | 다운로드 4.5 GB → 보통 **5~20분** (네트워크에 따라) |
-| **서버 실행** | `vectors.npz` **약 30 MB** | **약 200 MB** (벡터 float32 60 MB + 파이썬/Flask/NumPy) → 256 MB 이상 권장, 512 MB 면 여유 | 로딩 < 1초 |
-| **Docker 이미지** (`BUILD_VECTORS=0`) | 이미지 약 350 MB 안팎 + 마운트한 `data/` | 컨테이너 ~200 MB | 첫 시작 시 벡터 자동 다운로드(위와 동일) |
-| **Docker 이미지** (`BUILD_VECTORS=1`) | 빌드 시 약 5 GB 임시, 최종 이미지 +30 MB | 동일 | 빌드 시 5~20분 |
+| **벡터 준비** (`prepare_vectors.py`, 300,000단어) | 결과 **약 172 MiB** + words.txt 3.5 MB (임시 파일 거의 없음) | 약 100 MB 이하 (memmap 에 바로 쓰기) | 압축 데이터 **약 240 MB** 만 수신 → 보통 **수십 초~1분** (네트워크에 따라) |
+| **서버 실행** | `vectors.npy` **약 172 MiB** + `words.txt` | 상주(익명) 약 **80~100 MB** · 페이지 캐시 포함 순간 최대 **약 300 MB** → 512 MB 에 여유 | 로딩 < 1초 (mmap) |
+| **Docker 이미지** (`BUILD_VECTORS=0`) | 이미지 약 350 MB 안팎 + 마운트한 `data/` | 컨테이너 ~100–300 MB | 첫 시작 시 벡터 자동 준비(위와 동일) |
+| **Docker 이미지** (`BUILD_VECTORS=1`) | 최종 이미지 +약 172 MiB | 동일 | 빌드 시 수십 초~1분 |
 
-> 준비 단계에서 내려받은 `cc.ko.300.vec.gz` 는 처리 후 **자동 삭제**됩니다(`--keep-download` 로 보관 가능). 이어받기(`.part`)를 지원하니 다운로드가 끊기면 다시 실행하면 됩니다.
+> 벡터 준비는 HTTP 스트리밍이라 `cc.ko.300.vec.gz`(4.5 GB) 파일 전체를 디스크에 저장하지 않습니다. 이미 받아 둔 `.vec` / `.vec.gz` 가 있으면 `--input` 으로 넘기면 됩니다(원본은 읽기만 하고 지우지 않음).
 
 ---
 
@@ -65,12 +65,12 @@ cd hidden-word-fasttext-server
 docker compose up --build
 ```
 
-- `./data/vectors.npz` 가 없으면 컨테이너 **첫 시작 때** 엔트리포인트가 자동으로 한 번 내려받아 만듭니다(로그에 진행 상황이 찍힘, 5~20분). 이때 도커가 접근할 수 있는 디스크에 약 5 GB 이상 여유가 있어야 합니다.
+- `./data/vectors.npy` + `words.txt` 가 없으면 컨테이너 **첫 시작 때** 엔트리포인트가 자동으로 한 번 만듭니다(로그에 진행 상황이 찍힘, 수십 초~1분).
 - 벡터를 **미리** 만들어 컨테이너 시작을 빠르게 하려면:
 
 ```bash
 python3 -m pip install numpy
-python3 prepare_vectors.py --max-words 50000          # → ./data/vectors.npz (약 30 MB)
+python3 prepare_vectors.py --max-words 300000        # → ./data/vectors.npy (약 172 MiB) + words.txt
 docker compose up --build
 ```
 
@@ -87,7 +87,7 @@ docker run --rm -p 8080:8080 hidden-word-similarity
 cd hidden-word-fasttext-server
 python3 -m pip install -r requirements.txt
 
-python3 prepare_vectors.py                 # 다운로드 + 상위 50,000단어 → ./data/vectors.npz
+python3 prepare_vectors.py                 # URL 스트리밍 + 상위 300,000단어 → ./data/vectors.npy
 # 이미 받아 둔 파일이 있으면:
 # python3 prepare_vectors.py --input /path/to/cc.ko.300.vec.gz
 
@@ -99,24 +99,24 @@ gunicorn -w 1 -b 0.0.0.0:8080 --timeout 60 server:app
 
 | 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
-| `--max-words N` | `50000` | 빈도순 상위 N개 한글 단어만 유지 (도달하면 스캔 조기 종료) |
+| `--max-words N` | `300000` | 빈도순 상위 N개 한글 단어만 유지 (도달하면 스트림을 닫고 종료) |
 | `--min-words N` | `1000` | 조건에 맞는 단어가 이보다 적으면 오류(exit 2) — 잘못된 파일 방지 |
-| `--input PATH` | (없음) | 로컬 `.vec` 또는 `.vec.gz` 사용 (다운로드 생략) |
+| `--input PATH` | (없음) | 로컬 `.vec` 또는 `.vec.gz` 사용 (URL 스트리밍 대신) |
 | `--url URL` | 공식 cc.ko.300 URL | 다른 fastText 벡터 URL 로 바꿀 때 |
-| `--output PATH` | `<이 폴더>/data/vectors.npz` | 결과 파일 경로 |
+| `--output PATH` | `<이 폴더>/data/vectors.npy` | 결과 벡터 파일 경로 (`words.txt`·`meta.json` 도 같은 폴더에 저장) |
 | `--dim N` | `300` | 파일 헤더 차원과 다르면 오류. `0` 이면 헤더 값을 그대로 사용 |
-| `--download-dir PATH` | 출력 폴더 | 다운로드 파일을 둘 곳 |
-| `--keep-download` | 꺼짐 | 처리 후 원본 `.vec.gz` 보관 |
+| `--timeout 초` | `60` | URL 연결/읽기 타임아웃 |
 
 출력 예시:
 
 ```
-[download] 완료: /app/data/cc.ko.300.vec.gz (4.5 GB, 1분 40초)
-[prepare] 헤더: 어휘 2,163,340개, 차원 300
-[prepare] 스트리밍 시작: cc.ko.300.vec.gz (상위 50,000개 한글 단어, ^[가-힣]{1,12}$)
-[prepare] 완료: 50,000단어 × 300차원 · float16 · L2 정규화 · 30.1 MB → /app/data/vectors.npz
-[prepare] 확인한 줄 1,284,910 · 중복 0 · 불량 0 · 처리 시간 1분 12초
-[prepare] 노름 확인(샘플): 평균 1.0000, 최소 0.9998, 최대 1.0001
+[prepare] URL 스트리밍 시작: https://dl.fbaipublicfiles.com/fasttext/vectors-crawl/cc.ko.300.vec.gz
+[prepare] 헤더: 어휘 2,000,000개, 차원 300
+[prepare] 스트리밍 시작: ... (상위 300,000개 한글 단어, ^[가-힣]{1,12}$ — 명사·고유명사·형용사·동사 모두 포함)
+[prepare] 완료: 300,000단어 × 300차원 · float16 · L2 정규화 · 171.7 MB → data/vectors.npy (+ words.txt)
+[prepare] 확인한 줄 375,453 · 중복 0 · 불량 0 · 처리 시간 10초 · 내려받은 압축 데이터 239.5 MB
+[prepare] 노름 확인(샘플): 평균 1.0000, 최소 0.9999, 최대 1.0002
+[prepare] --max-words 에 도달해 스트림을 중지했습니다.
 ```
 
 ---
@@ -131,7 +131,7 @@ gunicorn -w 1 -b 0.0.0.0:8080 --timeout 60 server:app
 curl -s http://localhost:8080/health
 ```
 ```json
-{"ok": true, "words": 50000, "dims": 300}
+{"ok": true, "words": 300000, "dims": 300, "dtype": "float16"}
 ```
 
 ### 5-2. 단어 존재·순위
@@ -234,7 +234,7 @@ fastText 한국어 단어쌍의 코사인은 대체로 -0.1~0.75 사이에 몰�
 - 매우 가까운 말(동의어·유의어) → **~80–97**
 - 같은 단어 → **100**
 
-실제 `vectors.npz` 로 몇 쌍을 재어 보고 `server.py` 의 `SCORE_ANCHORS` 숫자만 바꾸면 원하는 체감으로 조정할 수 있습니다.
+실제 `vectors.npy` 로 몇 쌍을 재어 보고 `server.py` 의 `SCORE_ANCHORS` 숫자만 바꾸면 원하는 체감으로 조정할 수 있습니다.
 
 ### 5-8. 오류 형식과 상태 코드
 
@@ -246,7 +246,7 @@ fastText 한국어 단어쌍의 코사인은 대체로 -0.1~0.75 사이에 몰�
 | 401 | `unauthorized` | `API_KEY` 가 설정된 서버에 키 없이/틀린 키로 요청 (`WWW-Authenticate: Bearer`) |
 | 404 | `not_found` / `word_not_found` / `no_hint_in_band` / `no_candidates` | 없는 주소, 사전에 없는 단어, 힌트 구간에 후보 없음 등 |
 | 405 | `method_not_allowed` | GET 전용 주소에 다른 메서드 |
-| 503 | `vectors_not_loaded` | `vectors.npz` 가 없거나 아직 준비 안 됨 (메시지에 해결법 포함) |
+| 503 | `vectors_not_loaded` | `vectors.npy` / `words.txt` 가 없거나 아직 준비 안 됨 (메시지에 해결법 포함) |
 
 ### 5-9. API 키 보호 (선택)
 
@@ -279,25 +279,25 @@ curl "http://localhost:8080/api/word/사과?key=$API_KEY"
 3. 배포가 끝나면 `https://<서비스명>.onrender.com/health` 로 확인:
    ```bash
    curl -s https://hidden-word-similarity.onrender.com/health
-   # {"ok": true, "words": 50000, "dims": 300}
+   # {"ok": true, "words": 300000, "dims": 300, "dtype": "float16"}
    ```
 4. 대시보드 → **Environment** 에서 `API_KEY`(선택, `sync: false`)·`ALLOWED_ORIGINS` 를 바꿀 수 있습니다. 바꾸면 자동 재배포됩니다.
 
 **Render 자원 현실 점검**
 
-- **무료 플랜**: RAM 512 MB, 영구 디스크 없음, 15분 미사용 시 잠들었다가 첫 요청에 깨어납니다(콜드 스타트, 몇 초). 이 서버 메모리(~200 MB)는 512 MB 에 넉넉히 들어갑니다.
-- **빌드**: `buildCommand` 가 `data/vectors.npz` 가 없으면 `cc.ko.300.vec.gz`(약 4.5 GB)를 내려받아 처리합니다. **빌드 환경에 약 5 GB 임시 디스크와 5~15분 이상의 시간**이 필요하며, 무료 플랜 빌드 제한에 걸릴 수 있습니다.
-  - 빠르게 가려면: 로컬에서 만든 `data/vectors.npz`(약 30 MB)를 저장소에 **직접 커밋**해 두세요. `buildCommand` 가 파일이 있으면 다운로드를 건너뜁니다(`test -f data/vectors.npz || ...`).
+- **무료 플랜**: RAM 512 MB, 영구 디스크 없음, 15분 미사용 시 잠들었다가 첫 요청에 깨어납니다(콜드 스타트, 몇 초). 300,000단어 벡터는 float16 172 MiB 를 mmap 으로 열고 16,384행씩만 float32 로 바꿔 계산하므로, 상주(익명) 메모리 ~80 MB · 순간 최대 ~300 MB 로 512 MB 에 여유가 있습니다.
+- **빌드**: `buildCommand` 가 `data/vectors.npy` 가 없으면 `cc.ko.300.vec.gz` 를 HTTP 로 **상위 300,000단어까지(약 240 MB)만 스트리밍**해서 `vectors.npy`(약 172 MiB) + `words.txt` 를 만듭니다. 4.5 GB 전체를 받지 않으므로 보통 1~2분이면 끝나고 임시 디스크도 거의 쓰지 않습니다.
+  - 더 빠르게 가려면: 로컬에서 만든 `data/vectors.npy` + `words.txt` 를 저장소에 **직접 커밋**해 두세요(약 172 MiB — GitHub 파일 크기 제한 100 MB 때문에 Git LFS 가 필요할 수 있음). `buildCommand` 가 파일이 있으면 스트리밍을 건너뜁니다(`test -f data/vectors.npy || ...`).
   - 또는 Docker 서비스로 배포하고 `BUILD_VECTORS=1` 을 쓰세요(아래).
-- 잠든 뒤 깨어날 때마다 `vectors.npz`(30 MB)를 다시 읽는 데 1초 미만 걸립니다.
-- 수동 설정으로도 가능: **New → Web Service** → 저장소 → Runtime `Python 3.11` → Build Command `pip install -r requirements.txt && (test -f data/vectors.npz || python prepare_vectors.py --max-words 50000 --output data/vectors.npz)` → Start Command `gunicorn -w 1 -b 0.0.0.0:$PORT --timeout 60 server:app` → Health Check Path `/health` → 환경변수 `DATA_DIR=./data`, `ALLOWED_ORIGINS=*` (+ 원하면 `API_KEY`).
+- 잠든 뒤 깨어날 때마다 `vectors.npy`(172 MiB)를 mmap 으로 다시 여는 데 1초 미만 걸립니다. 첫 전체 스캔(nearest/hint)은 디스크에서 페이지를 읽느라 1~1.5초, 이후에는 0.15~0.2초입니다.
+- 수동 설정으로도 가능: **New → Web Service** → 저장소 → Runtime `Python 3.11` → Build Command `pip install -r requirements.txt && (test -f data/vectors.npy || python prepare_vectors.py --max-words 300000 --output data/vectors.npy)` → Start Command `gunicorn -w 1 -b 0.0.0.0:$PORT --timeout 60 server:app` → Health Check Path `/health` → 환경변수 `DATA_DIR=./data`, `ALLOWED_ORIGINS=*` (+ 원하면 `API_KEY`).
 
 ### 6-2. Railway (Docker 자동 인식)
 
 1. Railway → **New Project → Deploy from GitHub repo** → 이 폴더가 있는 저장소 선택. Railway 가 `Dockerfile` 을 자동으로 찾습니다.
-2. 기본값(`BUILD_VECTORS=0`)이면 **첫 부팅 때** 컨테이너가 벡터를 내려받습니다(에페메랄 디스크라 재배포마다 다시 받으므로 비추천).
-   - 권장: `Dockerfile` 의 `ARG BUILD_VECTORS=0` 을 `ARG BUILD_VECTORS=1` 로 바꿔 커밋하면 **이미지 빌드 때** 벡터가 구워져 재배포 때도 다시 받지 않습니다. (빌드에 4.5 GB 다운로드·수 분 소요)
-   - 또는 Railway **Volume** 을 `/app/data` 에 붙이고, 한 번 `python prepare_vectors.py --output /app/data/vectors.npz` 를 실행한 뒤 `AUTO_DOWNLOAD=0` 으로 두는 방법도 있습니다.
+2. 기본값(`BUILD_VECTORS=0`)이면 **첫 부팅 때** 컨테이너가 벡터를 준비합니다(에페메랄 디스크라 재배포마다 다시 받으므로 비추천).
+   - 권장: `Dockerfile` 의 `ARG BUILD_VECTORS=0` 을 `ARG BUILD_VECTORS=1` 로 바꿔 커밋하면 **이미지 빌드 때** 벡터가 구워져 재배포 때도 다시 받지 않습니다. (빌드에 약 240 MB 스트리밍·수십 초~1분)
+   - 또는 Railway **Volume** 을 `/app/data` 에 붙이고, 한 번 `python prepare_vectors.py --output /app/data/vectors.npy` 를 실행한 뒤 `AUTO_DOWNLOAD=0` 으로 두는 방법도 있습니다.
 3. **Variables**: `DATA_DIR=/app/data`, `ALLOWED_ORIGINS=*`, (선택) `API_KEY`, `LOG_LEVEL=INFO`.
 4. **Settings → Networking → Generate Domain** 으로 HTTPS 주소를 받습니다. 헬스체크 경로는 `/health`.
 5. 요금제·무료 크레딧은 시점에 따라 달라지니 대시보드에서 확인하세요. RAM 512 MB 면 충분합니다.
@@ -316,7 +316,7 @@ fly launch --no-deploy          # 앱 이름·리전 선택 → fly.toml 생성
   dockerfile = "Dockerfile"
 
 [build.args]
-  BUILD_VECTORS = "1"          # 이미지 빌드 때 벡터 구워 넣기 (4.5 GB 다운로드, 수 분)
+  BUILD_VECTORS = "1"          # 이미지 빌드 때 벡터 구워 넣기 (약 240 MB 스트리밍, 수십 초~1분)
 
 [http_service]
   internal_port = 8080
@@ -343,14 +343,14 @@ fly status                      # 머신 상태
 curl -s https://<앱이름>.fly.dev/health
 ```
 
-- `BUILD_VECTORS=1` 로 구워 두면 머신이 꺼졌다 켜져도(scale to zero) 다시 받지 않습니다. 이미지 크기는 약 350 MB + 30 MB.
+- `BUILD_VECTORS=1` 로 구워 두면 머신이 꺼졌다 켜져도(scale to zero) 다시 받지 않습니다. 이미지 크기는 약 350 MB + 약 172 MiB.
 - 비밀 값: `fly secrets set API_KEY=... ALLOWED_ORIGINS=https://...`
 
 ---
 
 ## 7. 다음 단계 — 배포한 URL 을 **히든 워드** 미니앱에 연결하기
 
-지금 히든 워드는 `mini-apps/hidden-word/index.html` + `app.py` 안의 **오프라인 유사도 엔진**(24개 주제·576개 단어·명시적 연결 951쌍)으로 돌아갑니다. 이 서버를 붙이면 훨씬 넓은 50,000단어 어휘와 연속적인 0~100 점수를 쓸 수 있습니다.
+지금 히든 워드는 `mini-apps/hidden-word/index.html` + `app.py` 안의 **오프라인 유사도 엔진**(24개 주제·576개 단어·명시적 연결 951쌍)으로 돌아갑니다. 이 서버를 붙이면 훨씬 넓은 300,000단어 어휘(명사·고유명사·형용사 포함)와 연속적인 0~100 점수를 쓸 수 있습니다.
 
 ### 7-1. 연결 방식 두 가지
 
@@ -437,8 +437,8 @@ cd hidden-word-fasttext-server
 python3 test_server.py
 ```
 
-- 큰 다운로드 없이 **합성 미니 벡터(16차원·53단어)** 로 `prepare_vectors.py` → `server.py` 전체를 검증합니다(106개 검사).
-- 확인 항목: 헤더/필터/중복/12글자 경계/정규화/`--max-words`/`--min-words`/`--dim`, `/health`, `/api/word`, `/api/similarity`(같은 단어=100, 대칭성, 범위 0~100, OOV, 400), `/api/nearest`, `/api/candidates`, `/api/hint`(구간 내, exclude, 404 안내, 전략), `API_KEY`(401/200, 3가지 전달법, `/health` 공개), CORS·출처 제한, 404/405, 벡터 없음 503.
+- 큰 다운로드 없이 **합성 미니 벡터(16차원·61단어, 형용사 8개 포함)** 로 `prepare_vectors.py` → `server.py` 전체를 검증합니다(137개 검사). 이어서 **300,000 × 300 float16 합성 파일**을 별도 자식 프로세스로 만들어 서버를 띄우고 `/health`·`similarity`·`nearest`·`hint`·`candidates` 를 호출한 뒤 최대 RSS(VmHWM)를 재는 메모리 벤치마크를 돌립니다(450 MB 미만인지 검사 — 실측 약 297 MB).
+- 확인 항목: 헤더/필터/중복/12글자 경계/정규화/**형용사 8개 통과**/**float16 vs float64 코사인 오차 < 0.002**/**mmap_mode='r' 읽기**/**chunked nearest == 전체 행렬 스캔(1 ulp 이내) & API 결과 동일**/`--max-words`/`--min-words`/`--dim`, `/health`(dtype 포함), `/api/word`, `/api/similarity`(같은 단어=100, 대칭성, 범위 0~100, OOV, 400), `/api/nearest`, `/api/candidates`, `/api/hint`(구간 내, exclude, 404 안내, 전략), `API_KEY`(401/200, 3가지 전달법, `/health` 공개), CORS·출처 제한, 404/405, 벡터 없음 503, 예전 vectors.npz 만 있을 때 안내, `SCAN_CHUNK_ROWS` 환경변수, 메모리 벤치마크.
 - 실제 데이터로는: `python3 prepare_vectors.py --max-words 5000` (빠른 확인용) 후 `python3 server.py` 를 띄워 아래 curl 로 눈으로 확인하세요.
 
 ```bash
@@ -457,12 +457,12 @@ curl -s -G http://localhost:8080/api/hint --data-urlencode "secret=사과" --dat
 
 | 증상 | 원인·해결 |
 | --- | --- |
-| `/health` 가 503 `vectors_not_loaded` | `data/vectors.npz` 가 없습니다. `prepare_vectors.py` 실행 또는 `./data` 마운트. 메시지에 경로와 해결법이 찍힙니다. |
-| 다운로드가 중간에 끊김 | 다시 실행하면 `.part` 에서 **이어받기**를 시도합니다. 끝내 안 되면 `--input` 으로 다른 경로의 파일을 주거나 브라우저로 받아 두세요. |
+| `/health` 가 503 `vectors_not_loaded` | `data/vectors.npy` / `words.txt` 가 없습니다(예전 `vectors.npz` 형식은 더 이상 읽지 않음). `prepare_vectors.py` 실행 또는 `./data` 마운트. 메시지에 경로와 해결법이 찍힙니다. |
+| 스트리밍이 중간에 끊김 | 다시 실행하면 처음부터 다시 받습니다(앞부분 240 MB 라 금방 끝남). 사내망 등에서 막히면 `--url` 을 미러로 바꾸거나 `--input` 으로 받아 둔 파일을 주세요. |
 | `--dim` 불일치 오류 | `cc.ko.300` 은 300차원입니다. 다른 벡터 파일이면 `--dim 0` 으로 헤더 값을 쓰게 하세요. |
-| 메모리 부족(OOM, 512 MB 미만) | 벡터 float32 로드에 약 60 MB + 런타임 ~100 MB 가 필요합니다. 최소 256 MB, 권장 512 MB. 워커는 반드시 **1개**(-w 1)로 두세요 — 워커마다 벡터를 따로 올립니다. |
+| 메모리 부족(OOM, 512 MB 미만) | 300,000단어 기준 상주(익명) ~80 MB + mmap 페이지 캐시(~190 MB, 압박 시 회수됨) → 순간 최대 약 300 MB 입니다. 512 MB 권장. 워커는 반드시 **1개**(-w 1)로 두세요 — 워커마다 스캔 버퍼(19 MiB)와 단어 인덱스를 따로 가집니다. `SCAN_CHUNK_ROWS` 를 줄이면 순간 메모리를 더 낮출 수 있습니다(기본 16384). |
 | 첫 요청이 느림 | 서버(무료 Render 등)가 잠들었다가 깨어나는 중이거나 벡터 첫 로딩(1초 미만)입니다. 몇 초 뒤 다시 호출하세요. |
-| 사전에 단어가 없다고 나옴(OOV) | 상위 50,000단어 밖이거나 조사·활용형입니다. 비밀 단어는 `/api/candidates` 로 고르는 것이 안전합니다. |
+| 사전에 단어가 없다고 나옴(OOV) | 상위 300,000단어 밖이거나, 한글 음절만으로 되지 않은 단어(영문·숫자·기호·띄어쓰기 포함, 13글자 이상)입니다. 비밀 단어는 `/api/candidates` 로 고르거나 미니앱의 검증된 명사 목록을 쓰는 것이 안전합니다. |
 | CORS 오류(브라우저) | `ALLOWED_ORIGINS` 에 미니앱을 여는 출처(스킴+호스트)를 추가하세요. 기본 `*` 이면 문제 없습니다. |
 | 점수가 너무 짜다/후하다 | `server.py` 의 `SCORE_ANCHORS` 표만 조정하면 됩니다(5-7 참고). |
 | Docker 이미지에 벡터가 안 보임 | `.dockerignore` 에 `data/` 가 있습니다. 마운트(`-v ./data:/app/data`)하거나 `BUILD_VECTORS=1` 로 빌드하세요. |
@@ -472,4 +472,4 @@ curl -s -G http://localhost:8080/api/hint --data-urlencode "secret=사과" --dat
 ## 10. 라이선스·출처 표기
 
 - 벡터: **Meta fastText** 크롤 벡터 `cc.ko.300` — <https://fasttext.cc/docs/en/crawl-vectors.html> — **CC-BY-SA 3.0**
-- 이 서버 코드(`prepare_vectors.py`, `server.py`)는 자유롭게 수정·배포할 수 있으며, `data/vectors.npz` 는 위 CC-BY-SA 3.0 을 따릅니다. 서비스 화면이나 문서에 "한국어 단어 벡터: Meta fastText cc.ko.300 (CC-BY-SA 3.0)" 문구를 남겨 주세요.
+- 이 서버 코드(`prepare_vectors.py`, `server.py`)는 자유롭게 수정·배포할 수 있으며, `data/vectors.npy` 는 위 CC-BY-SA 3.0 을 따릅니다. 서비스 화면이나 문서에 "한국어 단어 벡터: Meta fastText cc.ko.300 (CC-BY-SA 3.0)" 문구를 남겨 주세요.

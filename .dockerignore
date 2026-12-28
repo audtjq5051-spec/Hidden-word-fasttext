@@ -1,5 +1,8 @@
 # 벡터 데이터는 이미지에 기본 포함하지 않는다 (마운트하거나 BUILD_VECTORS=1 로 빌드)
 data/
+*.npy
+*.npy.tmp
+*.npy.shrink
 *.vec
 *.vec.gz
 *.part

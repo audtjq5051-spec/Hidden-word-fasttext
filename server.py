@@ -2,17 +2,21 @@
 # -*- coding: utf-8 -*-
 """히든 워드 — 한국어 단어 유사도 API 서버 (Meta fastText cc.ko.300).
 
-data/vectors.npz (prepare_vectors.py 가 만든 float16 L2 정규화 벡터)을
-한 번 메모리에 올린 뒤, 단어/유사도/가까운 단어/후보/힌트 API 를 제공한다.
+data/vectors.npy (prepare_vectors.py 가 만든 float16 L2 정규화 벡터, 최대 30만 단어)와
+data/words.txt 를 읽어 단어/유사도/가까운 단어/후보/힌트 API 를 제공한다.
+벡터 행렬은 RAM 에 복사하지 않고 mmap_mode='r' 로 열어 OS 페이지 캐시에 맡기고,
+전체 단어 스캔(nearest/hint)은 chunk 단위로 float32 로 바꿔 계산하므로
+Render 무료 플랜(512 MB)에서도 30만 단어가 여유 있게 돈다.
 
 환경변수:
-    DATA_DIR        vectors.npz 가 있는 폴더 (기본 ./data)
-    PORT            직접 실행 시 포트 (기본 8080, gunicorn 은 -b 로 받음)
-    API_KEY         설정하면 /health 를 제외한 모든 요청에 키 필요
-                    (Authorization: Bearer <key> · X-API-Key: <key> · ?key=<key>)
-    ALLOWED_ORIGINS CORS 허용 출처. 기본 "*" (전체 허용) 또는 쉼표로 구분한 목록
-                    예: "https://hidden-word.example.com,https://pickle.example.com"
-    LOG_LEVEL       로그 수준 (기본 INFO)
+    DATA_DIR         vectors.npy · words.txt 가 있는 폴더 (기본 ./data)
+    PORT             직접 실행 시 포트 (기본 8080, gunicorn 은 -b 로 받음)
+    API_KEY          설정하면 /health 를 제외한 모든 요청에 키 필요
+                     (Authorization: Bearer <key> · X-API-Key: <key> · ?key=<key>)
+    ALLOWED_ORIGINS  CORS 허용 출처. 기본 "*" (전체 허용) 또는 쉼표로 구분한 목록
+                     예: "https://hidden-word.example.com,https://pickle.example.com"
+    LOG_LEVEL        로그 수준 (기본 INFO)
+    SCAN_CHUNK_ROWS  전체 단어 스캔 시 한 번에 float32 로 바꾸는 행 수 (기본 16384)
 
 직접 실행:
     python3 server.py
@@ -35,8 +39,11 @@ from pathlib import Path
 import numpy as np
 from flask import Flask, jsonify, request
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 SERVICE_NAME = "hidden-word-similarity"
+VECTORS_FILENAME = "vectors.npy"
+WORDS_FILENAME = "words.txt"
+DEFAULT_SCAN_CHUNK_ROWS = 16384
 
 logger = logging.getLogger(SERVICE_NAME)
 if not logging.getLogger().handlers:
@@ -192,14 +199,24 @@ def is_everyday_candidate(word: str) -> bool:
 
 
 class VectorStore:
-    """vectors.npz 를 한 번만 읽어 메모리(float32, L2 정규화)에 보관한다."""
+    """data/vectors.npy(float16, mmap_mode='r')와 data/words.txt 를 연결해 둔다.
+
+    벡터 행렬은 RAM 으로 복사하지 않는다 — np.memmap 으로 읽기 전용 매핑만 만들고
+    OS 페이지 캐시가 관리하게 두어 상주(익명) 메모리를 아주 낮게 유지한다.
+    한 행(차원×2바이트)만 읽는 similarity 는 행을 float32 로 캐스팅해 내적하고,
+    전체 단어를 훑는 nearest/hint 는 SCAN_CHUNK_ROWS 행씩 float32 로 바꿔 계산한다.
+    """
 
     def __init__(self, data_dir):
         self.data_dir = Path(data_dir)
-        self.vectors: np.ndarray | None = None  # (N, dims) float32, 행마다 L2 정규화
+        self.vectors: np.ndarray | None = None  # (N, dims) float16 memmap, 행마다 L2 정규화
         self.words: list[str] = []
         self.index: dict[str, int] = {}
         self.dims: int = 0
+        self.dtype: str = ""
+        self.scan_chunk_rows: int = max(
+            1, int(os.environ.get("SCAN_CHUNK_ROWS", str(DEFAULT_SCAN_CHUNK_ROWS)))
+        )
         self.load_error: str | None = None
         self.load_seconds: float | None = None
         self._lock = threading.Lock()
@@ -207,7 +224,11 @@ class VectorStore:
 
     @property
     def path(self) -> Path:
-        return self.data_dir / "vectors.npz"
+        return self.data_dir / VECTORS_FILENAME
+
+    @property
+    def words_path(self) -> Path:
+        return self.data_dir / WORDS_FILENAME
 
     @property
     def ready(self) -> bool:
@@ -226,8 +247,8 @@ class VectorStore:
                 self.load_seconds = time.perf_counter() - started
                 self.load_error = None
                 logger.info(
-                    "벡터 로드 완료: %d단어 × %d차원 (%.2f초) ← %s",
-                    len(self.words), self.dims, self.load_seconds, self.path,
+                    "벡터 로드 완료: %d단어 × %d차원 · %s · mmap (%.2f초) ← %s",
+                    len(self.words), self.dims, self.dtype, self.load_seconds, self.path,
                 )
                 return True
             except Exception as exc:  # noqa: BLE001
@@ -239,31 +260,62 @@ class VectorStore:
 
     def _load(self) -> None:
         path = self.path
+        wpath = self.words_path
         if not path.is_file():
+            alt = self.data_dir / "vectors.npz"
+            alt_ok = False
+            if alt.is_file():
+                # 예전 빌드 명령(--output data/vectors.npz)으로 새 스크립트가 만든 파일이면
+                # 내용은 같은 .npy 형식이므로 그대로 mmap 으로 읽는다.
+                try:
+                    probe = np.load(alt, mmap_mode="r", allow_pickle=False)
+                    alt_ok = isinstance(probe, np.ndarray) and probe.ndim == 2 and probe.dtype.kind == "f"
+                    del probe
+                except Exception:
+                    alt_ok = False
+            if alt_ok:
+                path = alt
+            else:
+                extra = (
+                    " (예전 vectors.npz 파일이 있습니다 — 새 형식은 vectors.npy + words.txt 입니다. "
+                    "prepare_vectors.py 로 다시 만들어 주세요)"
+                    if alt.is_file()
+                    else ""
+                )
+                raise FileNotFoundError(
+                    f"{path} 파일이 없습니다. 먼저 `python prepare_vectors.py --max-words 300000` 을 실행하거나 "
+                    f"data 폴더가 마운트되었는지 확인하세요.{extra}"
+                )
+        if not wpath.is_file():
             raise FileNotFoundError(
-                f"{path} 파일이 없습니다. 먼저 `python prepare_vectors.py --max-words 50000` 을 실행하거나 "
-                "data/vectors.npz 가 마운트되었는지 확인하세요."
+                f"{wpath} 파일이 없습니다. prepare_vectors.py 가 vectors.npy 와 함께 만듭니다."
             )
-        with np.load(path, allow_pickle=False) as data:
-            missing = [key for key in ("vectors", "words") if key not in data.files]
-            if missing:
-                raise ValueError(f"{path} 에 필요한 배열이 없습니다: {', '.join(missing)}")
-            raw_vectors = np.asarray(data["vectors"])
-            words = [str(w) for w in data["words"].tolist()]
 
-        if raw_vectors.ndim != 2:
-            raise ValueError(f"vectors 는 2차원이어야 합니다 (shape={raw_vectors.shape})")
-        if raw_vectors.shape[0] != len(words):
-            raise ValueError(f"vectors 행 수({raw_vectors.shape[0]})와 words 수({len(words)})가 다릅니다")
-        if raw_vectors.shape[0] == 0:
+        # mmap_mode='r': 파일을 통째로 RAM 에 올리지 않고 읽기 전용으로 매핑
+        vectors = np.load(path, mmap_mode="r", allow_pickle=False)
+        if not isinstance(vectors, np.ndarray) or vectors.ndim != 2:
+            raise ValueError(f"vectors 는 2차원이어야 합니다 (shape={getattr(vectors, 'shape', None)})")
+        if vectors.dtype.kind != "f":
+            raise ValueError(f"vectors 는 실수(float16)여야 합니다 (dtype={vectors.dtype})")
+
+        with open(wpath, "r", encoding="utf-8") as fh:
+            words = fh.read().splitlines()
+        if vectors.shape[0] != len(words):
+            raise ValueError(f"vectors 행 수({vectors.shape[0]})와 words 수({len(words)})가 다릅니다")
+        if vectors.shape[0] == 0:
             raise ValueError("벡터가 비어 있습니다")
 
-        vectors = np.ascontiguousarray(raw_vectors, dtype=np.float32)
-        # 저장 시 이미 정규화했지만, 다른 도구가 만든 npz 도 안전하게 쓰도록 다시 정규화
-        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-        np.divide(vectors, np.where(norms > 0.0, norms, 1.0), out=vectors)
-        if not np.isfinite(vectors).all():
+        # 로드 때 전체 파일을 훑지 않도록 표본만 확인한다
+        n = int(vectors.shape[0])
+        sample_idx = np.unique(np.linspace(0, n - 1, num=min(n, 128)).astype(np.int64))
+        sample = np.asarray(vectors[sample_idx], dtype=np.float32)
+        if not np.isfinite(sample).all():
             raise ValueError("벡터에 NaN/Inf 값이 있습니다")
+        norms = np.linalg.norm(sample, axis=1)
+        if float(np.max(np.abs(norms - 1.0))) > 0.02:
+            raise ValueError(
+                "벡터 행이 L2 정규화되어 있지 않습니다 — prepare_vectors.py 로 다시 만들어 주세요"
+            )
 
         index: dict[str, int] = {}
         for i, word in enumerate(words):
@@ -274,7 +326,29 @@ class VectorStore:
         self.words = words
         self.index = index
         self.dims = int(vectors.shape[1])
+        self.dtype = str(vectors.dtype)
         self._eligible_cache = {}
+
+    def row_f32(self, idx: int) -> np.ndarray:
+        """한 단어의 벡터 한 행만 float32 로 읽는다 (300차원 → 1.2 KB)."""
+        return np.asarray(self.vectors[idx], dtype=np.float32)
+
+    def scan_scores(self, idx: int, chunk_rows: int | None = None) -> np.ndarray:
+        """모든 단어와 idx 단어의 내적(=코사인)을 float32 배열로 돌려준다.
+
+        행렬을 chunk_rows 행씩만 float32 로 변환해 계산하므로 임시 메모리는
+        chunk_rows × 차원 × 4바이트로 제한된다 (16,384행 × 300차원 → 약 19 MiB).
+        """
+        n = len(self.words)
+        chunk = int(chunk_rows if chunk_rows is not None else self.scan_chunk_rows)
+        chunk = max(1, min(chunk, n))
+        q = self.row_f32(idx)
+        out = np.empty(n, dtype=np.float32)
+        for start in range(0, n, chunk):
+            end = min(start + chunk, n)
+            block = np.asarray(self.vectors[start:end], dtype=np.float32)
+            np.matmul(block, q, out=out[start:end])
+        return out
 
     def eligible_indices(self, pool_size: int) -> np.ndarray:
         """빈도 상위 pool_size 안에서 일상 단어 필터를 통과한 인덱스 배열(캐시)."""
@@ -435,7 +509,9 @@ def create_app(
     def health():
         if not store.ready and not store.ensure_loaded():
             return json_error(503, "vectors_not_loaded", store.load_error or "vectors not loaded")
-        return jsonify({"ok": True, "words": len(store.words), "dims": store.dims})
+        return jsonify(
+            {"ok": True, "words": len(store.words), "dims": store.dims, "dtype": store.dtype}
+        )
 
     @app.get("/api/word/<path:word>")
     def api_word(word: str):
@@ -484,7 +560,8 @@ def create_app(
                 cosine = 1.0
                 score = 100
             else:
-                cosine = float(np.dot(store.vectors[ia], store.vectors[ib]))
+                # 행 두 개만 float32 로 읽어 내적 (float16 저장 → float32 계산)
+                cosine = float(np.dot(store.row_f32(ia), store.row_f32(ib)))
                 cosine = max(-1.0, min(1.0, cosine))
                 score = cosine_to_score(cosine)
             payload["cosine"] = round(cosine, 4)
@@ -516,7 +593,8 @@ def create_app(
         if n <= 1:
             return jsonify({"ok": True, "word": w, "k": 0, "neighbors": []})
 
-        sims = np.asarray(store.vectors @ store.vectors[idx], dtype=np.float32).copy()
+        # 전체 단어와의 코사인을 chunk 단위 float32 계산으로 구한다 (메모리 절약)
+        sims = store.scan_scores(idx)
         sims[idx] = -np.inf
         take = min(k, n - 1)
         # 점수 내림차순, 동점이면 빈도 순위(idx) 오름차순으로 결정적 정렬
@@ -604,7 +682,7 @@ def create_app(
         exclude.add(w)
 
         n = len(store.words)
-        sims = np.asarray(store.vectors @ store.vectors[idx], dtype=np.float32)
+        sims = store.scan_scores(idx)
         scores = cosines_to_scores(sims.astype(np.float64))
         valid = np.ones(n, dtype=bool)
         valid[idx] = False

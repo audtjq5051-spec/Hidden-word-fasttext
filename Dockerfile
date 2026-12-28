@@ -15,14 +15,14 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY prepare_vectors.py server.py docker-entrypoint.sh ./
 RUN chmod +x /app/docker-entrypoint.sh && mkdir -p /app/data
 
-# BUILD_VECTORS=1 이면 이미지 빌드 때 vectors.npz(약 30 MB)를 구워 넣는다.
-#   빌드 단계에서 cc.ko.300.vec.gz(약 4.5 GB)를 내려받으므로 네트워크와 임시 디스크 약 5 GB 가 필요하고,
-#   보통 5~20분 걸린다. 원본 .vec.gz 는 처리 후 이미지에 남지 않는다(최종 이미지 증가는 ~30 MB).
+# BUILD_VECTORS=1 이면 이미지 빌드 때 vectors.npy(300,000단어 float16 ≈ 172 MiB) + words.txt 를 구워 넣는다.
+#   빌드 단계에서 cc.ko.300.vec.gz 를 HTTP 로 스트리밍(상위 300,000단어까지 약 250 MB만 수신)하므로
+#   보통 1~2분이면 끝나고 원본 .vec.gz 는 디스크에 남지 않는다(최종 이미지 증가는 ~172 MiB).
 # BUILD_VECTORS=0(기본)이면 컨테이너 첫 시작 때 엔트리포인트가 자동으로 한 번 준비한다.
 ARG BUILD_VECTORS=0
-ARG MAX_WORDS=50000
+ARG MAX_WORDS=300000
 RUN if [ "$BUILD_VECTORS" = "1" ]; then \
-      python prepare_vectors.py --max-words "$MAX_WORDS" --output /app/data/vectors.npz; \
+      python prepare_vectors.py --max-words "$MAX_WORDS" --output /app/data/vectors.npy; \
     fi
 
 EXPOSE 8080
