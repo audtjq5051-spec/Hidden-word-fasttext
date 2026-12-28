@@ -1,0 +1,23 @@
+# 벡터 데이터는 이미지에 기본 포함하지 않는다 (마운트하거나 BUILD_VECTORS=1 로 빌드)
+data/
+*.vec
+*.vec.gz
+*.part
+
+# 파이썬 캐시·테스트 산출물
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.tmp
+*.npz.tmp
+
+# 개발/문서 파일
+.git/
+.gitignore
+.venv/
+venv/
+.env
+test_server.py
+README_KO.md
+*.zip

@@ -1,0 +1,23 @@
+# 큰 벡터 데이터·원본 다운로드 (커밋하지 않음 — 필요하면 force add)
+data/
+*.vec
+*.vec.gz
+*.part
+
+# 파이썬
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# 환경
+.env
+.env.*
+!.env.example
+
+# 테스트·임시 파일
+*.tmp
+*.npz.tmp
+tests_tmp/

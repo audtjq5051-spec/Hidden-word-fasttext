@@ -1,0 +1,692 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""히든 워드 — 한국어 단어 유사도 API 서버 (Meta fastText cc.ko.300).
+
+data/vectors.npz (prepare_vectors.py 가 만든 float16 L2 정규화 벡터)을
+한 번 메모리에 올린 뒤, 단어/유사도/가까운 단어/후보/힌트 API 를 제공한다.
+
+환경변수:
+    DATA_DIR        vectors.npz 가 있는 폴더 (기본 ./data)
+    PORT            직접 실행 시 포트 (기본 8080, gunicorn 은 -b 로 받음)
+    API_KEY         설정하면 /health 를 제외한 모든 요청에 키 필요
+                    (Authorization: Bearer <key> · X-API-Key: <key> · ?key=<key>)
+    ALLOWED_ORIGINS CORS 허용 출처. 기본 "*" (전체 허용) 또는 쉼표로 구분한 목록
+                    예: "https://hidden-word.example.com,https://pickle.example.com"
+    LOG_LEVEL       로그 수준 (기본 INFO)
+
+직접 실행:
+    python3 server.py
+프로덕션:
+    gunicorn -w 1 -b 0.0.0.0:8080 --timeout 60 server:app
+"""
+
+from __future__ import annotations
+
+import hmac
+import logging
+import os
+import random
+import re
+import threading
+import time
+import unicodedata
+from pathlib import Path
+
+import numpy as np
+from flask import Flask, jsonify, request
+
+__version__ = "1.0.0"
+SERVICE_NAME = "hidden-word-similarity"
+
+logger = logging.getLogger(SERVICE_NAME)
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+# ---------------------------------------------------------------------------
+# 코사인 유사도 → 0..100 "게임 점수" 보정 곡선
+# ---------------------------------------------------------------------------
+# fastText cc.ko.300 한국어 단어쌍의 코사인은 대체로 -0.1 ~ 0.75 범위에 온다.
+# 아래 앵커(cosine, score) 사이를 선형 보간해서 단조 증가하고 매끄럽게 0..100 으로 매핑한다.
+#   · 관련 없는 단어  ~ 10–30
+#   · 같은 주제       ~ 50–75
+#   · 매우 가까운 말  ~ 80–97
+#   · 같은 단어(또는 완전 동일 벡터) = 100
+# 실제 데이터로 보고 싶으면 이 목록만 고치면 된다.
+SCORE_ANCHORS: list[tuple[float, float]] = [
+    (-0.35, 0),
+    (-0.20, 0),
+    (-0.05, 4),
+    (0.05, 14),
+    (0.15, 28),
+    (0.25, 40),
+    (0.40, 55),
+    (0.52, 68),
+    (0.60, 78),
+    (0.68, 87),
+    (0.76, 94),
+    (0.85, 98),
+    (1.00, 100),
+]
+_SCORE_X = np.array([p[0] for p in SCORE_ANCHORS], dtype=np.float64)
+_SCORE_Y = np.array([p[1] for p in SCORE_ANCHORS], dtype=np.float64)
+
+# ---------------------------------------------------------------------------
+# /api/candidates 용 "일상 단어" 필터
+# ---------------------------------------------------------------------------
+# 빈도 상위 구간에는 조사·대명사·활용형이 많아서 비밀 단어 후보로 쓰기엔 부적절하다.
+# 완벽한 형태소 분석 대신, 흔한 기능어 목록 + 어미 규칙으로 걸러낸다. 필요하면 자유롭게 수정.
+EVERYDAY_MIN_LEN = 2
+EVERYDAY_MAX_LEN = 6
+
+EVERYDAY_STOPWORDS: set[str] = {
+    # 대명사·지시어
+    "나", "너", "저", "우리", "저희", "너희", "그녀", "그들", "이것", "그것", "저것",
+    "여기", "거기", "저기", "누구", "무엇", "어디", "언제", "어느", "어떤", "어떻게",
+    "자기", "자신", "모두", "여러분", "당신", "이곳", "그곳", "저곳", "이때", "그때",
+    "저때", "이런", "그런", "저런", "무슨", "모든", "각각", "여러",
+    # 접속사·부사·관형사
+    "그리고", "그러나", "하지만", "그래서", "따라서", "또한", "또는", "및", "즉",
+    "만약", "비록", "왜냐하면", "게다가", "그런데", "그래도", "오히려", "차라리",
+    "매우", "아주", "정말", "진짜", "너무", "많이", "조금", "좀", "가장", "다시",
+    "이미", "아직", "벌써", "곧", "늘", "항상", "자주", "가끔", "때때로", "함께",
+    "서로", "직접", "특히", "약간", "대단히", "상당히", "비교적", "다소", "거의",
+    "전혀", "결코", "반드시", "꼭", "마침", "드디어", "마침내", "즉시", "곧바로",
+    "천천히", "빨리", "일찍", "늦게", "멀리", "가까이", "높이", "낮게", "크게",
+    "작게", "좋게", "나쁘게", "함께", "스스로", "도대체", "과연", "설마", "아마",
+    # 흔한 조사·의존명사
+    "에서", "에게", "한테", "께서", "으로", "로서", "로써", "과의", "와의", "에의",
+    "에는", "에도", "에만", "에서는", "에서도", "에서의", "에게는", "에게도", "에게서",
+    "한테는", "한테도", "까지", "부터", "보다", "처럼", "같이", "마다", "밖에", "대로",
+    "든지", "이나", "이며", "것", "수", "등", "때", "때문", "데", "줄", "뿐", "만큼",
+    "적", "듯", "채", "척", "셈", "번", "명", "년", "월", "일", "시", "분", "초", "원",
+    "살", "군", "양", "편", "쪽", "중", "간", "김", "리", "위해", "위한", "통해", "통한",
+    "대한", "대해", "관한", "관해", "따라", "따른", "인한", "인해",
+    # 흔한 용언 기본형
+    "하다", "되다", "있다", "없다", "이다", "아니다", "보다", "주다", "받다", "가다",
+    "오다", "알다", "모르다", "만들다", "생각하다", "말하다", "보이다", "들리다", "같다",
+    "다르다", "좋다", "나쁘다", "크다", "작다", "많다", "적다", "높다", "낮다", "길다",
+    "짧다", "빠르다", "느리다", "새롭다", "쉽다", "어렵다", "중요하다", "필요하다",
+    "가능하다", "다양하다", "많아지다", "늘다", "줄다", "나타나다", "나타내다", "가지다",
+    "가지고", "들다", "나오다", "들어가다", "나가다", "돌아가다", "돌아오다", "살다",
+    "죽다", "웃다", "울다", "먹다", "마시다", "자다", "일어나다", "앉다", "서다", "걷다",
+    "뛰다", "타다", "내리다", "열다", "닫다", "사다", "팔다", "쓰다", "읽다", "듣다",
+    "말하다", "묻다", "대답하다", "기다리다", "찾다", "잃다", "잡다", "놓다", "넣다",
+    "빼다", "바꾸다", "고르다", "정하다", "시작하다", "끝나다", "계속하다", "노력하다",
+    "원하다", "바라다", "믿다", "느끼다", "기억하다", "잊다", "이해하다", "설명하다",
+    "사용하다", "이용하다", "포함하다", "의미하다", "가리키다", "가르치다", "배우다",
+    "공부하다", "일하다", "놀다", "쉬다", "도와주다", "고맙다", "감사하다", "미안하다",
+    "죄송하다", "반갑다", "기쁘다", "슬프다", "화나다", "무섭다", "재미있다", "재미없다",
+    "맛있다", "맛없다", "예쁘다", "아름답다", "멋있다", "귀엽다", "편하다", "불편하다",
+    "건강하다", "행복하다", "조용하다", "시끄럽다", "밝다", "어둡다", "따뜻하다", "차갑다",
+    "뜨겁다", "시원하다", "춥다", "덥다", "흐리다", "맑다", "비슷하다", "같아지다",
+    # 흔한 활용형
+    "한다", "된다", "있다", "없다", "했다", "됐다", "이었다", "였다", "입니다", "합니다",
+    "됩니다", "있습니다", "없습니다", "아닙니다", "했습니다", "됐습니다", "이었습니다",
+    "였습니다", "하는", "되는", "있는", "없는", "하여", "해서", "하면", "하지", "하기",
+    "하며", "하던", "했던", "되어", "돼서", "되면", "되고", "되지", "되기", "있으면",
+    "있어서", "있어도", "있지만", "없으면", "없어서", "없다면", "같은", "같고", "같아",
+    "같습니다", "다른", "다르게", "다르면", "좋은", "나쁜", "많은", "적은", "큰", "작은",
+    "새로운", "높은", "낮은", "긴", "짧은", "빠른", "느린", "쉬운", "어려운", "중요한",
+    "필요한", "가능한", "다양한", "위한", "통한", "대한", "관한", "따른", "인한", "의한",
+    "해요", "예요", "이에요", "아니에요", "네요", "군요", "지요", "잖아요", "거예요",
+    "겁니다", "것이다", "수있다", "때문에", "그러므로", "그러면", "그렇지만", "그러니까",
+}
+
+EVERYDAY_BLOCKED_SUFFIXES: tuple[str, ...] = (
+    "습니다", "합니다", "됩니다", "입니다", "였습니다", "했습니다", "됐습니다",
+    "이었습니다", "아닙니다", "니까", "는다", "한다", "된다", "했다", "됐다",
+    "이다", "하다", "되다", "있다", "없다", "같다", "보인다", "싶다", "싶어", "싶은",
+    "하는", "되는", "있는", "없는", "하여", "해서", "하면", "하지", "하기", "하며",
+    "했던", "되던", "있던", "없던", "해요", "예요", "이에요", "네요", "군요", "지요",
+    "잖아요", "거예요", "겁니다", "때문", "위해", "위한", "통해", "통한", "대한",
+    "대해", "관한", "관해", "따라", "따른", "인한", "인해", "좋은", "나쁜", "많은",
+    "적은", "큰", "작은", "새로운", "다른", "같은", "어떤", "무슨", "이런", "그런",
+    "저런", "모든", "여러", "으며", "이며", "거나", "면서", "지만", "는데", "다가",
+)
+
+EVERYDAY_BLOCKED_WORDS: set[str] = {
+    # 게임에 쓰기 곤란한 비속어·혐오 표현(최소한만)
+    "시발", "씨발", "씨빨", "시빨", "개새끼", "병신", "좆", "미친놈", "미친년", "새끼",
+    "염병", "지랄", "닥쳐", "꺼져", "죽어", "패륜", "쓰레기",
+}
+
+
+def normalize_word(raw) -> str:
+    """유니코드 NFC 정규화 + 앞뒤 공백 제거 + 연속 공백을 하나로."""
+    if raw is None:
+        return ""
+    text = unicodedata.normalize("NFC", str(raw))
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def cosine_to_score(cosine: float, exact: bool = False) -> int:
+    """코사인(-1..1)을 0..100 게임 점수로 변환. exact=True(같은 단어)면 무조건 100."""
+    if exact:
+        return 100
+    if cosine >= 1.0:
+        return 100
+    if cosine <= float(_SCORE_X[0]):
+        return 0
+    value = float(np.interp(float(cosine), _SCORE_X, _SCORE_Y))
+    return int(np.clip(np.rint(value), 0, 100))
+
+
+def cosines_to_scores(cosines: np.ndarray) -> np.ndarray:
+    """코사인 배열 → int16 점수 배열(벡터화)."""
+    mapped = np.interp(np.asarray(cosines, dtype=np.float64), _SCORE_X, _SCORE_Y)
+    return np.clip(np.rint(mapped), 0, 100).astype(np.int16)
+
+
+def is_everyday_candidate(word: str) -> bool:
+    """비밀 단어 후보로 쓸 만한 일상 단어인지 휴리스틱 판별."""
+    if not (EVERYDAY_MIN_LEN <= len(word) <= EVERYDAY_MAX_LEN):
+        return False
+    if word in EVERYDAY_STOPWORDS or word in EVERYDAY_BLOCKED_WORDS:
+        return False
+    if word.endswith(EVERYDAY_BLOCKED_SUFFIXES):
+        return False
+    return True
+
+
+class VectorStore:
+    """vectors.npz 를 한 번만 읽어 메모리(float32, L2 정규화)에 보관한다."""
+
+    def __init__(self, data_dir):
+        self.data_dir = Path(data_dir)
+        self.vectors: np.ndarray | None = None  # (N, dims) float32, 행마다 L2 정규화
+        self.words: list[str] = []
+        self.index: dict[str, int] = {}
+        self.dims: int = 0
+        self.load_error: str | None = None
+        self.load_seconds: float | None = None
+        self._lock = threading.Lock()
+        self._eligible_cache: dict[int, np.ndarray] = {}
+
+    @property
+    def path(self) -> Path:
+        return self.data_dir / "vectors.npz"
+
+    @property
+    def ready(self) -> bool:
+        return self.vectors is not None
+
+    def ensure_loaded(self) -> bool:
+        """아직 안 읽었으면 읽는다. 실패해도 예외 대신 False + load_error."""
+        if self.vectors is not None:
+            return True
+        with self._lock:
+            if self.vectors is not None:
+                return True
+            started = time.perf_counter()
+            try:
+                self._load()
+                self.load_seconds = time.perf_counter() - started
+                self.load_error = None
+                logger.info(
+                    "벡터 로드 완료: %d단어 × %d차원 (%.2f초) ← %s",
+                    len(self.words), self.dims, self.load_seconds, self.path,
+                )
+                return True
+            except Exception as exc:  # noqa: BLE001
+                message = f"{type(exc).__name__}: {exc}"
+                if message != self.load_error:
+                    logger.error("벡터 로드 실패 (%s): %s", self.path, message)
+                self.load_error = message
+                return False
+
+    def _load(self) -> None:
+        path = self.path
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"{path} 파일이 없습니다. 먼저 `python prepare_vectors.py --max-words 50000` 을 실행하거나 "
+                "data/vectors.npz 가 마운트되었는지 확인하세요."
+            )
+        with np.load(path, allow_pickle=False) as data:
+            missing = [key for key in ("vectors", "words") if key not in data.files]
+            if missing:
+                raise ValueError(f"{path} 에 필요한 배열이 없습니다: {', '.join(missing)}")
+            raw_vectors = np.asarray(data["vectors"])
+            words = [str(w) for w in data["words"].tolist()]
+
+        if raw_vectors.ndim != 2:
+            raise ValueError(f"vectors 는 2차원이어야 합니다 (shape={raw_vectors.shape})")
+        if raw_vectors.shape[0] != len(words):
+            raise ValueError(f"vectors 행 수({raw_vectors.shape[0]})와 words 수({len(words)})가 다릅니다")
+        if raw_vectors.shape[0] == 0:
+            raise ValueError("벡터가 비어 있습니다")
+
+        vectors = np.ascontiguousarray(raw_vectors, dtype=np.float32)
+        # 저장 시 이미 정규화했지만, 다른 도구가 만든 npz 도 안전하게 쓰도록 다시 정규화
+        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+        np.divide(vectors, np.where(norms > 0.0, norms, 1.0), out=vectors)
+        if not np.isfinite(vectors).all():
+            raise ValueError("벡터에 NaN/Inf 값이 있습니다")
+
+        index: dict[str, int] = {}
+        for i, word in enumerate(words):
+            if word not in index:
+                index[word] = i
+
+        self.vectors = vectors
+        self.words = words
+        self.index = index
+        self.dims = int(vectors.shape[1])
+        self._eligible_cache = {}
+
+    def eligible_indices(self, pool_size: int) -> np.ndarray:
+        """빈도 상위 pool_size 안에서 일상 단어 필터를 통과한 인덱스 배열(캐시)."""
+        pool_size = max(1, min(int(pool_size), len(self.words)))
+        cached = self._eligible_cache.get(pool_size)
+        if cached is not None:
+            return cached
+        idxs = np.array(
+            [i for i in range(pool_size) if is_everyday_candidate(self.words[i])],
+            dtype=np.int64,
+        )
+        self._eligible_cache[pool_size] = idxs
+        return idxs
+
+
+def _supplied_key_ok(req, api_key: str) -> bool:
+    supplied = None
+    auth = req.headers.get("Authorization", "")
+    if auth:
+        parts = auth.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            supplied = parts[1].strip()
+    if not supplied:
+        supplied = req.headers.get("X-API-Key")
+    if not supplied:
+        supplied = req.args.get("key")
+    if not supplied:
+        return False
+    return hmac.compare_digest(str(supplied).encode("utf-8"), api_key.encode("utf-8"))
+
+
+def create_app(
+    data_dir=None,
+    api_key=None,
+    allowed_origins=None,
+    load_now: bool = True,
+) -> Flask:
+    """Flask 앱 생성. 인자를 주지 않으면 환경변수(DATA_DIR / API_KEY / ALLOWED_ORIGINS)를 읽는다."""
+    data_dir_value = data_dir if data_dir is not None else os.environ.get("DATA_DIR", "./data")
+    api_key_raw = api_key if api_key is not None else os.environ.get("API_KEY", "")
+    api_key_value = (api_key_raw or "").strip()
+    origins_raw = allowed_origins if allowed_origins is not None else os.environ.get("ALLOWED_ORIGINS", "*")
+    origins_raw = (origins_raw or "*").strip()
+    origin_items = [item.strip().rstrip("/") for item in origins_raw.split(",") if item.strip()]
+    allow_any_origin = "*" in origin_items or not origin_items
+    allowed_set = {item for item in origin_items if item != "*"}
+
+    store = VectorStore(data_dir_value)
+    if load_now:
+        store.ensure_loaded()
+
+    rng = random.SystemRandom()
+
+    app = Flask(__name__)
+    app.json.ensure_ascii = False  # 한글을 \uXXXX 로 이스케이프하지 않음
+    app.config["STORE"] = store
+    app.config["API_KEY"] = api_key_value
+    app.config["ALLOWED_ORIGINS"] = origins_raw
+
+    # ------------------------------------------------------------------ helpers
+    def json_error(status: int, code: str, message: str, **extra):
+        payload = {"ok": False, "error": code, "message": message}
+        payload.update(extra)
+        resp = jsonify(payload)
+        resp.status_code = status
+        if status == 401:
+            resp.headers["WWW-Authenticate"] = "Bearer"
+        return resp
+
+    def require_vectors():
+        if not store.ready and not store.ensure_loaded():
+            return json_error(
+                503,
+                "vectors_not_loaded",
+                store.load_error or "벡터가 아직 로드되지 않았습니다. prepare_vectors.py 를 먼저 실행하세요.",
+            )
+        return None
+
+    def parse_int_arg(name: str, default: int, minimum: int, maximum: int):
+        raw = request.args.get(name)
+        if raw is None or raw.strip() == "":
+            value = default
+        else:
+            try:
+                value = int(raw.strip())
+            except ValueError:
+                return None, json_error(400, "bad_request", f"쿼리 파라미터 '{name}' 은(는) 정수여야 합니다: {raw!r}")
+        if value < minimum or value > maximum:
+            return None, json_error(400, "bad_request", f"쿼리 파라미터 '{name}' 은(는) {minimum} ~ {maximum} 사이여야 합니다.")
+        return value, None
+
+    # ------------------------------------------------------------ auth / CORS
+    @app.before_request
+    def _before_request():
+        if request.method == "OPTIONS":
+            return ("", 204)  # CORS preflight 는 인증 없이 통과
+        if request.path == "/health":
+            return None  # Render/uptime 헬스체크는 항상 열어 둔다
+        if api_key_value and not _supplied_key_ok(request, api_key_value):
+            return json_error(
+                401,
+                "unauthorized",
+                "API 키가 필요합니다. 'Authorization: Bearer <key>' 헤더, 'X-API-Key' 헤더, "
+                "또는 ?key=<key> 쿼리 파라미터로 보내세요.",
+            )
+        return None
+
+    @app.after_request
+    def _after_request(resp):
+        origin = request.headers.get("Origin")
+        allow_value = None
+        if allow_any_origin:
+            allow_value = "*"
+        elif origin and origin.rstrip("/") in allowed_set:
+            allow_value = origin
+            resp.headers.add("Vary", "Origin")
+        if allow_value:
+            resp.headers["Access-Control-Allow-Origin"] = allow_value
+            resp.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
+            resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-API-Key"
+            resp.headers["Access-Control-Max-Age"] = "86400"
+        return resp
+
+    # ----------------------------------------------------------- error handlers
+    @app.errorhandler(404)
+    def _handle_404(_exc):
+        return json_error(404, "not_found", f"없는 주소입니다: {request.method} {request.path}")
+
+    @app.errorhandler(405)
+    def _handle_405(_exc):
+        return json_error(405, "method_not_allowed", f"허용되지 않는 메서드입니다: {request.method} {request.path}")
+
+    @app.errorhandler(500)
+    def _handle_500(_exc):
+        logger.exception("처리되지 않은 서버 오류")
+        return json_error(500, "internal_error", "서버 내부 오류가 났습니다.")
+
+    # ---------------------------------------------------------------- endpoints
+    @app.get("/")
+    def index():
+        return jsonify(
+            {
+                "ok": True,
+                "service": SERVICE_NAME,
+                "version": __version__,
+                "endpoints": [
+                    "GET /health",
+                    "GET /api/word/<word>",
+                    "GET /api/similarity?a=<w1>&b=<w2>",
+                    "GET /api/nearest?word=<w>&k=10",
+                    "GET /api/candidates?k=5&pool=5000",
+                    "GET /api/hint?secret=<w>&min=40&max=94&exclude=w1,w2",
+                ],
+            }
+        )
+
+    @app.get("/health")
+    def health():
+        if not store.ready and not store.ensure_loaded():
+            return json_error(503, "vectors_not_loaded", store.load_error or "vectors not loaded")
+        return jsonify({"ok": True, "words": len(store.words), "dims": store.dims})
+
+    @app.get("/api/word/<path:word>")
+    def api_word(word: str):
+        err = require_vectors()
+        if err is not None:
+            return err
+        w = normalize_word(word)
+        if not w:
+            return json_error(400, "bad_request", "단어가 비어 있습니다.")
+        idx = store.index.get(w)
+        return jsonify(
+            {
+                "ok": True,
+                "word": w,
+                "exists": idx is not None,
+                "rank": (idx + 1) if idx is not None else None,
+            }
+        )
+
+    @app.get("/api/similarity")
+    def api_similarity():
+        err = require_vectors()
+        if err is not None:
+            return err
+        a = normalize_word(request.args.get("a"))
+        b = normalize_word(request.args.get("b"))
+        if not a or not b:
+            return json_error(
+                400, "bad_request",
+                "쿼리 파라미터 'a' 와 'b' 가 필요합니다. 예: /api/similarity?a=사과&b=배",
+            )
+        ia = store.index.get(a)
+        ib = store.index.get(b)
+        exists_a = ia is not None
+        exists_b = ib is not None
+        payload = {
+            "ok": True,
+            "a": a,
+            "b": b,
+            "cosine": None,
+            "score": 0,
+            "exists": {"a": exists_a, "b": exists_b},
+        }
+        if exists_a and exists_b:
+            if ia == ib:
+                cosine = 1.0
+                score = 100
+            else:
+                cosine = float(np.dot(store.vectors[ia], store.vectors[ib]))
+                cosine = max(-1.0, min(1.0, cosine))
+                score = cosine_to_score(cosine)
+            payload["cosine"] = round(cosine, 4)
+            payload["score"] = int(score)
+        else:
+            missing = []
+            if not exists_a:
+                missing.append(a)
+            if not exists_b and b not in missing:
+                missing.append(b)
+            payload["missing"] = missing
+        return jsonify(payload)
+
+    @app.get("/api/nearest")
+    def api_nearest():
+        err = require_vectors()
+        if err is not None:
+            return err
+        w = normalize_word(request.args.get("word"))
+        if not w:
+            return json_error(400, "bad_request", "쿼리 파라미터 'word' 가 필요합니다.")
+        k, kerr = parse_int_arg("k", 10, 1, 200)
+        if kerr is not None:
+            return kerr
+        idx = store.index.get(w)
+        if idx is None:
+            return json_error(404, "word_not_found", f"'{w}' 는 사전에 없습니다.", word=w)
+        n = len(store.words)
+        if n <= 1:
+            return jsonify({"ok": True, "word": w, "k": 0, "neighbors": []})
+
+        sims = np.asarray(store.vectors @ store.vectors[idx], dtype=np.float32).copy()
+        sims[idx] = -np.inf
+        take = min(k, n - 1)
+        # 점수 내림차순, 동점이면 빈도 순위(idx) 오름차순으로 결정적 정렬
+        order = np.lexsort((np.arange(n), -sims))[:take]
+        neighbors = []
+        for j in order:
+            j = int(j)
+            cos = max(-1.0, min(1.0, float(sims[j])))
+            neighbors.append(
+                {
+                    "word": store.words[j],
+                    "cosine": round(cos, 4),
+                    "score": cosine_to_score(cos),
+                    "rank": j + 1,
+                }
+            )
+        return jsonify({"ok": True, "word": w, "k": take, "neighbors": neighbors})
+
+    @app.get("/api/candidates")
+    def api_candidates():
+        err = require_vectors()
+        if err is not None:
+            return err
+        n = len(store.words)
+        k, kerr = parse_int_arg("k", 5, 1, 50)
+        if kerr is not None:
+            return kerr
+        pool_size, perr = parse_int_arg("pool", min(5000, n), 1, n)
+        if perr is not None:
+            return perr
+        excluded = {
+            normalize_word(item)
+            for item in request.args.get("exclude", "").split(",")
+            if normalize_word(item)
+        }
+        eligible = store.eligible_indices(pool_size)
+        candidates = [int(i) for i in eligible if store.words[int(i)] not in excluded]
+        if not candidates:
+            return json_error(
+                404, "no_candidates",
+                "요청한 풀에서 제외 조건을 빼면 남는 후보 단어가 없습니다. pool 을 키우거나 exclude 를 줄여 보세요.",
+            )
+        take = min(k, len(candidates))
+        chosen = sorted(rng.sample(candidates, take))
+        return jsonify(
+            {
+                "ok": True,
+                "k": take,
+                "pool": pool_size,
+                "eligible": int(eligible.size),
+                "words": [store.words[i] for i in chosen],
+                "items": [{"word": store.words[i], "rank": i + 1} for i in chosen],
+            }
+        )
+
+    @app.get("/api/hint")
+    def api_hint():
+        err = require_vectors()
+        if err is not None:
+            return err
+        w = normalize_word(request.args.get("secret"))
+        if not w:
+            return json_error(400, "bad_request", "쿼리 파라미터 'secret' 이 필요합니다.")
+        lo, lerr = parse_int_arg("min", 40, 0, 100)
+        if lerr is not None:
+            return lerr
+        hi, herr = parse_int_arg("max", 94, 0, 100)
+        if herr is not None:
+            return herr
+        if lo > hi:
+            return json_error(400, "bad_request", "쿼리 파라미터 'min' 은 'max' 보다 작거나 같아야 합니다.")
+        strategy = (request.args.get("strategy") or "random").strip().lower()
+        if strategy not in ("random", "top", "middle"):
+            return json_error(400, "bad_request", "'strategy' 는 random, top, middle 중 하나여야 합니다.")
+
+        idx = store.index.get(w)
+        if idx is None:
+            return json_error(404, "word_not_found", f"'{w}' 는 사전에 없습니다.", word=w)
+
+        exclude = {
+            normalize_word(item)
+            for item in request.args.get("exclude", "").split(",")
+            if normalize_word(item)
+        }
+        exclude.add(w)
+
+        n = len(store.words)
+        sims = np.asarray(store.vectors @ store.vectors[idx], dtype=np.float32)
+        scores = cosines_to_scores(sims.astype(np.float64))
+        valid = np.ones(n, dtype=bool)
+        valid[idx] = False
+        for ex in exclude:
+            j = store.index.get(ex)
+            if j is not None:
+                valid[j] = False
+
+        mask = valid & (scores >= lo) & (scores <= hi)
+        cand = np.flatnonzero(mask)
+        if cand.size == 0:
+            best = None
+            v_idx = np.flatnonzero(valid)
+            if v_idx.size:
+                v_scores = scores[v_idx]
+                options = []
+                below = v_idx[v_scores < lo]
+                if below.size:
+                    options.append(int(below[np.argmax(scores[below])]))
+                above = v_idx[v_scores > hi]
+                if above.size:
+                    options.append(int(above[np.argmin(scores[above])]))
+                if options:
+                    j = min(
+                        options,
+                        key=lambda q: (min(abs(int(scores[q]) - lo), abs(int(scores[q]) - hi)), q),
+                    )
+                    best = {
+                        "word": store.words[j],
+                        "cosine": round(float(sims[j]), 4),
+                        "score": int(scores[j]),
+                        "rank": j + 1,
+                    }
+            payload = {
+                "ok": False,
+                "error": "no_hint_in_band",
+                "message": (
+                    f"점수 {lo}~{hi} 구간에 쓸 수 있는 힌트 단어가 없습니다. "
+                    f"구간을 넓혀 보세요(예: min={max(0, lo - 10)}, max={min(100, hi + 10)})."
+                ),
+                "secret": w,
+                "min": lo,
+                "max": hi,
+                "candidates": 0,
+            }
+            if best is not None:
+                payload["closest_outside_band"] = best
+            resp = jsonify(payload)
+            resp.status_code = 404
+            return resp
+
+        if strategy == "top":
+            j = int(max(cand.tolist(), key=lambda q: (int(scores[q]), -q)))
+        elif strategy == "middle":
+            target = (lo + hi) / 2.0
+            j = int(min(cand.tolist(), key=lambda q: (abs(float(scores[q]) - target), -int(scores[q]), q)))
+        else:
+            j = int(cand[rng.randrange(int(cand.size))])
+
+        cos = max(-1.0, min(1.0, float(sims[j])))
+        return jsonify(
+            {
+                "ok": True,
+                "secret": w,
+                "hint": store.words[j],
+                "cosine": round(cos, 4),
+                "score": int(scores[j]),
+                "rank": j + 1,
+                "min": lo,
+                "max": hi,
+                "strategy": strategy,
+                "candidates": int(cand.size),
+                "excluded": sorted(exclude),
+            }
+        )
+
+    return app
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8080"))
+    app.run(host="0.0.0.0", port=port, debug=False)
