@@ -436,8 +436,10 @@ class VectorStore:
     def _maximal_subword_parts(self, word: str) -> list[str]:
         """입력 단어의 연속 부분문자열(길이 len-1 … 2) 중 사전에 있는 조각들.
 
-        더 긴 매칭 안에 완전히 들어가는 짧은 조각은 뺀다.
+        긴 조각을 먼저 고르고, 더 긴 매칭 안에 들어가거나 이미 고른 조각과
+        겹치는 짧은 조각은 뺀다 (가장 긴 것부터, 같은 길이면 앞쪽부터).
         예: 에어프라이어 → [에어, 프라이어]  (프라이·라이어는 프라이어에 포함 → 제외)
+            키위주스 → [키위, 주스]        (키위·주스와 겹치는 위주는 제외)
         """
         n = len(word)
         spans: list[tuple[int, int, str]] = []
@@ -451,8 +453,8 @@ class VectorStore:
         spans.sort(key=lambda sp: (-(sp[1] - sp[0]), sp[0]))
         kept: list[tuple[int, int, str]] = []
         for start, end, piece in spans:
-            if any(ks <= start and end <= ke and (ke - ks) > (end - start) for ks, ke, _ in kept):
-                continue  # 더 긴 매칭에 완전히 포함됨
+            if any(not (end <= ks or ke <= start) for ks, ke, _ in kept):
+                continue  # 더 긴 조각에 포함되거나 겹침 → 짧은 쪽은 버린다
             kept.append((start, end, piece))
         if len(kept) > SUBWORD_MAX_PARTS:
             longest = sorted(kept, key=lambda sp: (-(sp[1] - sp[0]), sp[0]))[:SUBWORD_MAX_PARTS]

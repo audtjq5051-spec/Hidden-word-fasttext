@@ -49,7 +49,7 @@ INVALID_13 = "가나다라마바사아자차카타파"  # 13글자 → 제외
 GARBAGE = ["hello", "abc123", "12345", "가나다1", "사과!", "ㄱㄴㄷ", "測試"]
 # OOV 부분문자열(subword) 조합 테스트용 조각들 — NATURE 쪽과 같은 주제 축(3)을 공유한다.
 # '에어프라이어' → 에어 + 프라이어 로 풀리고, '프라이' 는 '프라이어' 안에 들어가 제외된다.
-SUBWORD = ["에어", "프라이", "프라이어", "튀김"]
+SUBWORD = ["에어", "프라이", "프라이어", "튀김", "키위", "주스", "위주"]
 NATURE_LIKE = NATURE + SUBWORD
 
 VALID_WORDS = FRUIT + ANIMAL + VEHICLE + NATURE + ADJECTIVES + SINGLES + TIGHT + UNRELATED + [VALID_12] + SUBWORD
@@ -482,6 +482,15 @@ def main() -> int:
         check(
             oov_sub["score"] >= 30 and oov_sub["score"] > oov_unrelated["score"],
             f"에어프라이어↔튀김 (같은 주제 조각) 점수 {oov_sub['score']} ≥ 30, 무관(의자) {oov_unrelated['score']} 보다 높음",
+        )
+        # 서로 겹치는 조각 중 짧거나 겹치는 쪽은 버리고 가장 긴 조각들만: 키위주스 → [키위, 주스] (위주 제외)
+        r = client.get("/api/similarity", query_string={"a": "키위주스", "b": "키위"})
+        oov_ov = jget(r)
+        check(
+            oov_ov["approx"] is True and oov_ov["resolve_method"]["a"] == "subword"
+            and oov_ov["parts"]["a"] == ["키위", "주스"] and "위주" not in oov_ov["parts"]["a"]
+            and oov_ov["score"] >= 40,
+            f"겹치는 조각을 뺀 부분문자열 조합(키위주스 → [키위, 주스]): 점수 {oov_ov['score']} {oov_ov['parts']}",
         )
         # 같은 OOV 단어끼리 → 100점
         r = client.get("/api/similarity", query_string={"a": "에어프라이어", "b": "에어프라이어"})
