@@ -47,8 +47,12 @@ UNRELATED = ["의자", "책상", "컴퓨터", "냉장고", "시계", "가방", "
 VALID_12 = "가나다라마바사아자차카타"  # 정확히 12글자 → 통과
 INVALID_13 = "가나다라마바사아자차카타파"  # 13글자 → 제외
 GARBAGE = ["hello", "abc123", "12345", "가나다1", "사과!", "ㄱㄴㄷ", "測試"]
+# OOV 부분문자열(subword) 조합 테스트용 조각들 — NATURE 쪽과 같은 주제 축(3)을 공유한다.
+# '에어프라이어' → 에어 + 프라이어 로 풀리고, '프라이' 는 '프라이어' 안에 들어가 제외된다.
+SUBWORD = ["에어", "프라이", "프라이어", "튀김"]
+NATURE_LIKE = NATURE + SUBWORD
 
-VALID_WORDS = FRUIT + ANIMAL + VEHICLE + NATURE + ADJECTIVES + SINGLES + TIGHT + UNRELATED + [VALID_12]
+VALID_WORDS = FRUIT + ANIMAL + VEHICLE + NATURE + ADJECTIVES + SINGLES + TIGHT + UNRELATED + [VALID_12] + SUBWORD
 assert len(VALID_WORDS) == len(set(VALID_WORDS)), "테스트 단어 중복"
 
 # 300,000 × 300 float16 메모리 벤치마크 설정
@@ -112,6 +116,8 @@ def build_synthetic_vec_lines() -> tuple[list[str], dict[str, np.ndarray]]:
     for w in UNRELATED:
         add(w, random_vec())
     add(VALID_12, random_vec())
+    for w in SUBWORD:
+        add(w, topic_vec(3, 0.30, range(4, DIM)))
     for token in GARBAGE + [INVALID_13]:
         add(token, random_vec())
     add("사과", random_vec())  # 중복 → 무시돼야 함
@@ -188,6 +194,8 @@ def call(path, **qs):
 
 st_h, health, ms_h = call("/health")
 st_s, sim, ms_s = call("/api/similarity", a=words[0], b=words[7])
+st_o, sim_o, ms_o = call("/api/similarity", a=words[0] + "퀴", b=words[2])
+oov = {"status": st_o, "approx": sim_o.get("approx"), "method": (sim_o.get("resolve_method") or {}).get("a"), "score": sim_o.get("score")}
 st_n, near, ms_n = call("/api/nearest", word=words[12345], k=10)
 st_hi, hint, ms_hi = call("/api/hint", secret=words[12345], min=10, max=60)
 st_c, cand, ms_c = call("/api/candidates", k=5)
@@ -199,6 +207,7 @@ for line in open("/proc/self/status"):
 out = {
     "health": health,
     "sim_status": st_s, "sim_cosine": sim.get("cosine"), "sim_score": sim.get("score"),
+    "oov": oov,
     "near_status": st_n, "near_count": len(near.get("neighbors", [])),
     "hint_status": st_hi, "hint": hint.get("hint"), "hint_score": hint.get("score"),
     "cand_status": st_c, "cand_k": cand.get("k"),
@@ -344,7 +353,12 @@ def main() -> int:
         # /health
         r = client.get("/health")
         body = jget(r)
-        check(r.status_code == 200 and body == {"ok": True, "words": len(VALID_WORDS), "dims": DIM, "dtype": "float16"}, f"/health 응답 {body}")
+        check(
+            r.status_code == 200
+            and body == {"ok": True, "words": len(VALID_WORDS), "dims": DIM, "dtype": "float16",
+                         "version": "2.1.0", "oov_fallback": True},
+            f"/health 응답 {body}")
+        check(server.__version__ == "2.1.0", "server.__version__ == 2.1.0")
         check(r.headers.get("Access-Control-Allow-Origin") == "*", "기본 CORS: Access-Control-Allow-Origin: *")
         check("application/json" in r.headers.get("Content-Type", ""), "/health JSON Content-Type")
 
@@ -356,7 +370,9 @@ def main() -> int:
 
         # 루트 / 오류
         r = client.get("/")
-        check(r.status_code == 200 and jget(r).get("service") == "hidden-word-similarity", "GET / 서비스 정보")
+        root_body = jget(r)
+        check(r.status_code == 200 and root_body.get("service") == "hidden-word-similarity", "GET / 서비스 정보")
+        check(root_body.get("version") == "2.1.0" and root_body.get("oov_fallback") is True, f"GET / version 2.1.0 + oov_fallback true: {root_body.get('version')}/{root_body.get('oov_fallback')}")
         r = client.get("/api/does-not-exist")
         body = jget(r)
         check(r.status_code == 404 and body.get("ok") is False and body.get("error") == "not_found", "없는 주소 → 404 JSON")
@@ -388,6 +404,12 @@ def main() -> int:
         check(r1["cosine"] == r2["cosine"] and r1["score"] == r2["score"], "대칭성: sim(a,b) == sim(b,a)")
         check(abs(r1["cosine"] - round(true_cos("사과", "포도"), 4)) < 1e-3, "cosine 이 실제 벡터 내적으로 계산됨")
         check(r1["score"] == server.cosine_to_score(r1["cosine"]), "score 가 보정 곡선과 일치")
+        # v2.1.0 정확 일치 회귀 없음: 사전 단어쌍은 approx false · exact · parts [] 그대로
+        check(
+            r1["approx"] is False and r1["resolved"] == {"a": True, "b": True}
+            and r1["resolve_method"] == {"a": "exact", "b": "exact"}
+            and r1["parts"] == {"a": [], "b": []},
+            f"사전 단어쌍(사과·포도)은 approx false, exact, parts [] 회귀 없음: {r1}")
 
         # 보정 곡선 구간 점검(합성 데이터: 같은 주제/매우 가까움/무관)
         fruit_pair = jget(client.get("/api/similarity", query_string={"a": "사과", "b": "바나나"}))
@@ -409,17 +431,123 @@ def main() -> int:
                     oob += 1
         check(oob == 0, "단어쌍 400개 모두 cosine ∈ [-1,1], score ∈ [0,100] 정수")
 
-        # OOV
+        # OOV (v2.1.0): 사전에 없어도 항상 200 + 점수. exists 는 원사전 등재 여부 그대로.
         r = client.get("/api/similarity", query_string={"a": "사과", "b": "없는단어"})
         body = jget(r)
         check(
-            r.status_code == 200 and body["ok"] is True and body["cosine"] is None and body["score"] == 0
-            and body["exists"] == {"a": True, "b": False} and body["missing"] == ["없는단어"],
-            f"OOV 유사도 → 200, cosine null, score 0, exists/missing 표시 {body}",
+            r.status_code == 200 and body["ok"] is True and body["cosine"] is None
+            and 5 <= body["score"] <= 20 and body["exists"] == {"a": True, "b": False}
+            and body["missing"] == ["없는단어"],
+            f"OOV(조각 없음) 유사도 → 200, cosine null, 폴백 5~20점, exists/missing 표시 {body}",
         )
-        r = client.get("/api/similarity", query_string={"a": "없는단어", "b": "또없는단어"})
+        check(
+            body["approx"] is True and body["resolved"] == {"a": True, "b": False}
+            and body["resolve_method"] == {"a": "exact", "b": "fallback"}
+            and body["parts"] == {"a": [], "b": []},
+            f"OOV 응답에 approx/resolved/resolve_method/parts 포함: {body}",
+        )
+        r = client.get("/api/similarity", query_string={"a": "없는단어", "b": "뷁훓쀍"})
         body = jget(r)
-        check(body["exists"] == {"a": False, "b": False} and body["score"] == 0, "둘 다 OOV 도 200 + exists false")
+        check(
+            body["exists"] == {"a": False, "b": False} and 5 <= body["score"] <= 20
+            and body["resolve_method"] == {"a": "fallback", "b": "fallback"},
+            f"둘 다 OOV(폴백) 도 200 + exists false + 5~20점: {body['score']}",
+        )
+
+        # ── OOV 부분문자열(subword) 조합: 에어프라이어 → 에어 + 프라이어 ──
+        r = client.get("/api/similarity", query_string={"a": "에어프라이어", "b": "튀김"})
+        oov_sub = jget(r)
+        check(
+            r.status_code == 200 and oov_sub["exists"] == {"a": False, "b": True}
+            and oov_sub["missing"] == ["에어프라이어"] and oov_sub["approx"] is True
+            and oov_sub["resolved"] == {"a": True, "b": True}
+            and oov_sub["resolve_method"] == {"a": "subword", "b": "exact"},
+            f"OOV 합성어 에어프라이어 → subword 로 해석, approx true: {oov_sub}",
+        )
+        check(
+            oov_sub["parts"] == {"a": ["에어", "프라이어"], "b": []},
+            f"최대 부분문자열만 사용: ['에어','프라이어'] (프라이·라이어는 프라이어 안에 들어가 제외): {oov_sub['parts']}",
+        )
+        # 수동 계산한 길이 가중(len**2.5) 평균 벡터와 코사인이 일치하는지
+        w_air, w_fry = 2 ** 2.5, 4 ** 2.5
+        manual_vec = (w_air * Vraw[widx["에어"]] + w_fry * Vraw[widx["프라이어"]]) / (w_air + w_fry)
+        manual_vec = manual_vec / np.linalg.norm(manual_vec)
+        manual_cos = float(np.dot(manual_vec, Vraw[widx["튀김"]]))
+        check(
+            abs(oov_sub["cosine"] - round(max(-1.0, min(1.0, manual_cos)), 4)) < 1e-3
+            and oov_sub["score"] == server.cosine_to_score(oov_sub["cosine"]),
+            f"subword 코사인({oov_sub['cosine']}) = 수동 가중평균 벡터 내적({manual_cos:.4f}), 점수 보정 일치",
+        )
+        oov_unrelated = jget(client.get("/api/similarity", query_string={"a": "에어프라이어", "b": "의자"}))
+        check(
+            oov_sub["score"] >= 30 and oov_sub["score"] > oov_unrelated["score"],
+            f"에어프라이어↔튀김 (같은 주제 조각) 점수 {oov_sub['score']} ≥ 30, 무관(의자) {oov_unrelated['score']} 보다 높음",
+        )
+        # 같은 OOV 단어끼리 → 100점
+        r = client.get("/api/similarity", query_string={"a": "에어프라이어", "b": "에어프라이어"})
+        same_oov = jget(r)
+        check(
+            same_oov["score"] == 100 and same_oov["cosine"] == 1.0 and same_oov["approx"] is True
+            and same_oov["exists"] == {"a": False, "b": False}
+            and same_oov["resolve_method"] == {"a": "subword", "b": "subword"}
+            and same_oov["parts"]["a"] == ["에어", "프라이어"],
+            f"동일 OOV 단어(에어프라이어↔에어프라이어) → 100점, approx true: {same_oov}",
+        )
+        # 부분문자열이 서로 다른 OOV: '산비' → 음절(산+비) 평균
+        r = client.get("/api/similarity", query_string={"a": "산비", "b": "산"})
+        oov_syl = jget(r)
+        manual_syl = Vraw[widx["산"]] + Vraw[widx["비"]]
+        manual_syl = manual_syl / np.linalg.norm(manual_syl)
+        manual_syl_cos = float(np.dot(manual_syl, Vraw[widx["산"]]))
+        check(
+            r.status_code == 200 and oov_syl["approx"] is True and oov_syl["resolved"] == {"a": True, "b": True}
+            and oov_syl["resolve_method"] == {"a": "syllable", "b": "exact"}
+            and oov_syl["parts"] == {"a": ["산", "비"], "b": []} and oov_syl["exists"]["a"] is False,
+            f"2글자+ 조각이 없는 OOV(산비) → 음절 폴백: {oov_syl}",
+        )
+        check(
+            abs(oov_syl["cosine"] - round(max(-1.0, min(1.0, manual_syl_cos)), 4)) < 1e-3
+            and oov_syl["score"] == server.cosine_to_score(oov_syl["cosine"]),
+            f"음절 평균 코사인({oov_syl['cosine']}) = 수동 계산({manual_syl_cos:.4f})",
+        )
+        # 완전 외계어: 뷁훓쀍 — 어떤 입력에도 오류 없이 200 + 결정적 5~20점
+        r = client.get("/api/similarity", query_string={"a": "뷁훓쀍", "b": "사과"})
+        alien = jget(r)
+        r2 = client.get("/api/similarity", query_string={"a": "뷁훓쀍", "b": "사과"})
+        check(
+            r.status_code == 200 and alien["ok"] is True and alien["approx"] is True
+            and alien["cosine"] is None and 5 <= alien["score"] <= 20
+            and alien["exists"] == {"a": False, "b": True}
+            and alien["resolved"] == {"a": False, "b": True}
+            and alien["resolve_method"] == {"a": "fallback", "b": "exact"}
+            and alien["parts"] == {"a": [], "b": []},
+            f"외계어 뷁훓쀍↔사과 → 200, cosine null, 5~20점, fallback: {alien}",
+        )
+        check(jget(r2)["score"] == alien["score"], "외계어 폴백 점수는 결정적(반복해도 같은 점수)")
+        r = client.get("/api/similarity", query_string={"a": "뷁훓쀍", "b": "뷁훓쀍"})
+        alien_same = jget(r)
+        check(
+            alien_same["score"] == 100 and alien_same["approx"] is True
+            and alien_same["resolve_method"] == {"a": "fallback", "b": "fallback"}
+            and alien_same["resolved"] == {"a": False, "b": False},
+            f"동일 외계어 뷁훓쀍↔뷁훓쀍 → 100점: {alien_same}",
+        )
+        r = client.get("/api/similarity", query_string={"a": "뷁훓쀍", "b": "쮑뿕"})
+        alien2 = jget(r)
+        check(5 <= alien2["score"] <= 20 and alien2["cosine"] is None, f"서로 다른 외계어도 5~20점: {alien2['score']}")
+        r = client.get("/api/similarity", query_string={"a": "산비", "b": "뷁훓쀍"})
+        mixed = jget(r)
+        check(
+            mixed["cosine"] is None and 5 <= mixed["score"] <= 20
+            and mixed["resolved"] == {"a": True, "b": False}
+            and mixed["resolve_method"] == {"a": "syllable", "b": "fallback"},
+            f"한쪽만 벡터(산비) · 한쪽 폴백(뷁훓쀍) → 폴백 점수: {mixed}",
+        )
+        # 헬퍼 직접 호출
+        check(store.resolve_word_vector("사과")["method"] == "exact" and store.resolve_word_vector("사과")["approx"] is False, "resolve_word_vector('사과') → exact")
+        check(server.resolve_word_vector(store, "에어프라이어")["method"] == "subword", "모듈 헬퍼 resolve_word_vector(store, word) 동작")
+        check(store.resolve_word_vector("에어프라이어") is store.resolve_word_vector("에어프라이어"), "OOV 해석은 캐시되어 같은 객체를 돌려줌")
+        check(server.fallback_pair_score("사과", "사과") == 100 and 5 <= server.fallback_pair_score("뷁훓쀍", "사과") <= 20, "fallback_pair_score: 동일 100 · 무관 5~20")
         r = client.get("/api/similarity", query_string={"a": "사과"})
         body = jget(r)
         check(r.status_code == 400 and body["ok"] is False and body["error"] == "bad_request", "b 누락 → 400 bad_request")
@@ -440,7 +568,36 @@ def main() -> int:
         check(all(neigh[j]["score"] >= neigh[j + 1]["score"] for j in range(len(neigh) - 1)), "이웃 score 도 내림차순")
         r = client.get("/api/nearest", query_string={"word": "없는단어"})
         body = jget(r)
-        check(r.status_code == 404 and body["error"] == "word_not_found", "OOV nearest → 404 word_not_found")
+        check(r.status_code == 404 and body["error"] == "word_not_found", "벡터를 못 만드는 OOV nearest → 404 word_not_found")
+        # v2.1.0: 조각으로 벡터를 만드는 OOV 는 nearest 도 계산
+        r = client.get("/api/nearest", query_string={"word": "에어프라이어", "k": 3})
+        near_oov = jget(r)
+        check(
+            r.status_code == 200 and near_oov["ok"] is True and near_oov["approx"] is True
+            and near_oov["resolve_method"] == "subword" and near_oov["parts"] == ["에어", "프라이어"]
+            and near_oov["k"] == 3 and len(near_oov["neighbors"]) == 3,
+            f"OOV 에어프라이어 nearest → 200, approx true, 이운 3개: {near_oov}",
+        )
+        check(
+            near_oov["neighbors"][0]["word"] == "프라이어" and near_oov["neighbors"][0]["score"] >= 95,
+            f"에어프라이어 최근접 이운은 조각 프라이어(>=95%%): {near_oov['neighbors'][0]}",
+        )
+        check(
+            all(set(n.keys()) == {"word", "cosine", "score", "rank"} for n in near_oov["neighbors"]),
+            "OOV nearest 이운 항목 키도 word, cosine, score, rank 그대로",
+        )
+        r = client.get("/api/nearest", query_string={"word": "산비", "k": 2})
+        near_syl = jget(r)
+        check(
+            r.status_code == 200 and near_syl["approx"] is True and near_syl["resolve_method"] == "syllable"
+            and near_syl["parts"] == ["산", "비"] and len(near_syl["neighbors"]) == 2,
+            f"음절 OOV 산비 nearest → 200, approx true: {near_syl}",
+        )
+        r = client.get("/api/nearest", query_string={"word": "뷁훓쀍", "k": 3})
+        check(r.status_code == 404 and jget(r)["error"] == "word_not_found", "외계어 nearest → 404 word_not_found")
+        r = client.get("/api/nearest", query_string={"word": "사과", "k": 3})
+        body = jget(r)
+        check(body.get("approx") is False and body.get("resolve_method") == "exact" and body.get("parts") == [], "사전 단어 nearest 는 approx false · exact 유지")
         r = client.get("/api/nearest")
         check(r.status_code == 400, "nearest word 누락 → 400")
         r = client.get("/api/nearest", query_string={"word": "사과", "k": "0"})
@@ -510,12 +667,12 @@ def main() -> int:
         r = client.get("/api/candidates", query_string={"k": 5, "pool": 9999})
         check(r.status_code == 400, "candidates pool>전체 → 400")
 
-        # /api/hint
-        r = client.get("/api/hint", query_string={"secret": "사과", "min": 40, "max": 80})
+        # /api/hint (60~80 구간은 합성 데이터에서 과일 그룹만 들어간다)
+        r = client.get("/api/hint", query_string={"secret": "사과", "min": 60, "max": 80})
         body = jget(r)
         check(r.status_code == 200 and body["ok"] and body["secret"] == "사과", "hint 기본 호출 성공")
         check("hint" in body and body["hint"] != "사과", "hint 단어가 비밀 단어와 다름")
-        check(40 <= body["score"] <= 80, f"hint 점수({body['score']})가 요청 구간 40~80 안")
+        check(60 <= body["score"] <= 80, f"hint 점수({body['score']})가 요청 구간 60~80 안")
         check(body["hint"] in FRUIT, "hint 단어는 사과와 같은 과일 그룹")
         check(abs(body["cosine"] - round(true_cos("사과", body["hint"]), 4)) < 1e-3, "hint cosine 이 실제 벡터 계산과 일치")
         check(body["score"] == server.cosine_to_score(body["cosine"]), "hint score 가 cos 에서 나온 보정 값")
@@ -574,7 +731,34 @@ def main() -> int:
         check(r.status_code == 400, "secret 누락 → 400")
         r = client.get("/api/hint", query_string={"secret": "없는단어"})
         body = jget(r)
-        check(r.status_code == 404 and body["error"] == "word_not_found", "OOV secret → 404")
+        check(r.status_code == 404 and body["error"] == "word_not_found", "벡터를 못 만드는 OOV secret → 404")
+        # v2.1.0: 조각으로 벡터를 만드는 OOV secret → hint 도 계산 (approx true)
+        r = client.get("/api/hint", query_string={"secret": "에어프라이어", "min": 40, "max": 94})
+        hint_oov = jget(r)
+        check(
+            r.status_code == 200 and hint_oov["ok"] is True and hint_oov["approx"] is True
+            and hint_oov["resolve_method"] == "subword" and hint_oov["parts"] == ["에어", "프라이어"]
+            and hint_oov["secret"] == "에어프라이어" and hint_oov["hint"] in words
+            and hint_oov["hint"] != "에어프라이어" and 40 <= hint_oov["score"] <= 94,
+            f"OOV 에어프라이어 hint → 200, approx true, 구간 안 점수: {hint_oov}",
+        )
+        manual_hint_cos = float(np.dot(manual_vec, Vraw[widx[hint_oov["hint"]]]))
+        check(
+            abs(hint_oov["cosine"] - round(max(-1.0, min(1.0, manual_hint_cos)), 4)) < 1e-3
+            and hint_oov["score"] == server.cosine_to_score(hint_oov["cosine"]),
+            f"OOV hint 코사인({hint_oov['cosine']}) = subword 벡터 수동 계산({manual_hint_cos:.4f}), 점수 보정 일치",
+        )
+        r = client.get("/api/hint", query_string={"secret": "산비", "min": 20, "max": 98})
+        hint_syl = jget(r)
+        check(
+            r.status_code == 200 and hint_syl["ok"] is True and hint_syl["approx"] is True
+            and hint_syl["resolve_method"] == "syllable" and 20 <= hint_syl["score"] <= 98,
+            f"음절 OOV 산비 hint → 200, approx true: {hint_syl.get('hint')} {hint_syl.get('score')}",
+        )
+        r = client.get("/api/hint", query_string={"secret": "뷁훓쀍"})
+        check(r.status_code == 404 and jget(r)["error"] == "word_not_found", "외계어 secret hint → 404")
+        r = client.get("/api/hint", query_string={"secret": "사과", "min": 40, "max": 80})
+        check(jget(r).get("approx") is False and jget(r).get("resolve_method") == "exact", "사전 단어 hint 는 approx false · exact 유지")
 
         print("[5/6] API_KEY · ALLOWED_ORIGINS · 데이터 없음 검증")
         # 5a. API_KEY + 출처 제한
@@ -691,6 +875,8 @@ def main() -> int:
                 f"(RssAnon {mem_mb.get('RssAnon')} / RssFile {mem_mb.get('RssFile')})"
             )
             check(info["health"].get("words") == BENCH_N and info["health"].get("dims") == BENCH_DIM and info["health"].get("dtype") == "float16", "벤치마크 /health: 300,000단어 · 300차원 · float16")
+            check(info["health"].get("version") == "2.1.0" and info["health"].get("oov_fallback") is True, "벤치마크 /health: version 2.1.0 · oov_fallback true")
+            check(info["oov"]["status"] == 200 and info["oov"]["approx"] is True and 0 <= info["oov"]["score"] <= 100, f"벤치마크 OOV similarity 200 + approx: {info['oov']}")
             check(info["vectors_type"] == "memmap" and info["dtype"] == "float16", "벤치마크 서버도 float16 vectors.npy 를 memmap 으로 보관")
             check(info["sim_status"] == 200 and info["sim_cosine"] is not None, "벤치마크 similarity 200")
             check(info["near_status"] == 200 and info["near_count"] == 10, "벤치마크 nearest k=10 → 이웃 10개")

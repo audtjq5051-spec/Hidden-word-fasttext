@@ -8,6 +8,14 @@ data/words.txt 를 읽어 단어/유사도/가까운 단어/후보/힌트 API �
 전체 단어 스캔(nearest/hint)은 chunk 단위로 float32 로 바꿔 계산하므로
 Render 무료 플랜(512 MB)에서도 30만 단어가 여유 있게 돈다.
 
+v2.1.0 — 사전에 없는 단어(OOV)도 항상 점수가 나온다.
+  · 사전 등재 단어는 기존 float16 행을 그대로 쓴다 (approx false, method "exact").
+  · OOV 는 resolve_word_vector() 가 필요한 행만 읽어 벡터를 만든다.
+      ② 사전에 있는 최대 부분문자열(2글자+) 조합 → method "subword" (parts 표시)
+      ③ 2글자+ 조각이 없으면 사전에 있는 한 글자(음절) 평균 → method "syllable"
+      ④ 아무 조각도 없으면 자모/문자 바이그램 기반 결정적 폴백 점수 → method "fallback"
+    (②③은 L2 정규화한 float32 벡터로 코사인 계산, ④는 cosine null + 5~20점대 일관 점수.)
+
 환경변수:
     DATA_DIR         vectors.npy · words.txt 가 있는 폴더 (기본 ./data)
     PORT             직접 실행 시 포트 (기본 8080, gunicorn 은 -b 로 받음)
@@ -39,8 +47,9 @@ from pathlib import Path
 import numpy as np
 from flask import Flask, jsonify, request
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 SERVICE_NAME = "hidden-word-similarity"
+OOV_FALLBACK = True
 VECTORS_FILENAME = "vectors.npy"
 WORDS_FILENAME = "words.txt"
 DEFAULT_SCAN_CHUNK_ROWS = 16384
@@ -187,6 +196,74 @@ def cosines_to_scores(cosines: np.ndarray) -> np.ndarray:
     return np.clip(np.rint(mapped), 0, 100).astype(np.int16)
 
 
+# ---------------------------------------------------------------------------
+# OOV(사전에 없는 단어) 해석 — v2.1.0
+# ---------------------------------------------------------------------------
+# 추가 RAM 없이 필요한 행만 store.row_f32(i) 로 읽어 벡터를 만든다.
+SUBWORD_MIN_LEN = 2
+SUBWORD_WEIGHT_POWER = 2.5      # 조각 길이 가중치: len ** 2.5
+SUBWORD_MAX_PARTS = 8           # 아주 긴 입력에서 조각 수 상한
+OOV_FALLBACK_MIN_SCORE = 5
+OOV_FALLBACK_MAX_SCORE = 90     # 서로 다른 두 단어의 폴백 점수 상한 (동일 단어는 100)
+_RESOLVE_CACHE_MAX = 1024
+
+# 한글 자모 토큰: 초성 L, 중성 V, 종성 T. 그 밖의 문자는 글자 그대로.
+_HANGUL_CHO = ["L%02d" % i for i in range(19)]
+_HANGUL_JUNG = ["V%02d" % i for i in range(21)]
+_HANGUL_JONG = ["T%02d" % i for i in range(28)]
+
+
+def _jamo_tokens(text: str) -> list[str]:
+    """문자열을 한글 자모 단위 토큰 열로 분해한다 (공백은 경계 토큰)."""
+    tokens: list[str] = []
+    for ch in text:
+        if ch.isspace():
+            tokens.append("|")
+            continue
+        code = ord(ch)
+        if 0xAC00 <= code <= 0xD7A3:
+            s = code - 0xAC00
+            tokens.append(_HANGUL_CHO[s // 588])
+            tokens.append(_HANGUL_JUNG[(s % 588) // 28])
+            jong = s % 28
+            if jong:
+                tokens.append(_HANGUL_JONG[jong])
+        else:
+            tokens.append(ch)
+    return tokens
+
+
+def _bigram_counts(text: str) -> dict:
+    from collections import Counter
+
+    toks = _jamo_tokens(text)
+    return Counter(zip(toks, toks[1:]))
+
+
+def char_bigram_dice(a: str, b: str) -> float:
+    """두 문자열의 자모/문자 바이그램 Dice 유사도 (0..1)."""
+    ba = _bigram_counts(a)
+    bb = _bigram_counts(b)
+    total = sum(ba.values()) + sum(bb.values())
+    if total <= 0:
+        return 0.0
+    shared = sum((ba & bb).values())
+    return (2.0 * shared) / float(total)
+
+
+def fallback_pair_score(a: str, b: str) -> int:
+    """벡터를 만들 수 없는 단어끼리(또는 한쪽만) 쓰는 결정적 폴백 점수.
+
+    동일한 단어는 100, 완전히 무관한 단어는 5~20 범위에 온다.
+    """
+    if a == b:
+        return 100
+    sim = char_bigram_dice(a, b)
+    raw = OOV_FALLBACK_MIN_SCORE + 80.0 * (sim ** 1.2)
+    value = int(round(raw))
+    return max(OOV_FALLBACK_MIN_SCORE, min(OOV_FALLBACK_MAX_SCORE, value))
+
+
 def is_everyday_candidate(word: str) -> bool:
     """비밀 단어 후보로 쓸 만한 일상 단어인지 휴리스틱 판별."""
     if not (EVERYDAY_MIN_LEN <= len(word) <= EVERYDAY_MAX_LEN):
@@ -221,6 +298,7 @@ class VectorStore:
         self.load_seconds: float | None = None
         self._lock = threading.Lock()
         self._eligible_cache: dict[int, np.ndarray] = {}
+        self._resolve_cache: dict[str, dict] = {}
 
     @property
     def path(self) -> Path:
@@ -339,16 +417,127 @@ class VectorStore:
         행렬을 chunk_rows 행씩만 float32 로 변환해 계산하므로 임시 메모리는
         chunk_rows × 차원 × 4바이트로 제한된다 (16,384행 × 300차원 → 약 19 MiB).
         """
+        return self.scan_scores_vec(self.row_f32(idx), chunk_rows)
+
+    def scan_scores_vec(self, q: np.ndarray, chunk_rows: int | None = None) -> np.ndarray:
+        """임의의 질의 벡터 q 와 모든 단어의 내적(=코사인)을 float32 배열로 돌려준다."""
         n = len(self.words)
         chunk = int(chunk_rows if chunk_rows is not None else self.scan_chunk_rows)
         chunk = max(1, min(chunk, n))
-        q = self.row_f32(idx)
+        q = np.asarray(q, dtype=np.float32)
         out = np.empty(n, dtype=np.float32)
         for start in range(0, n, chunk):
             end = min(start + chunk, n)
             block = np.asarray(self.vectors[start:end], dtype=np.float32)
             np.matmul(block, q, out=out[start:end])
         return out
+
+    # ------------------------------------------------------------ OOV 해석
+    def _maximal_subword_parts(self, word: str) -> list[str]:
+        """입력 단어의 연속 부분문자열(길이 len-1 … 2) 중 사전에 있는 조각들.
+
+        더 긴 매칭 안에 완전히 들어가는 짧은 조각은 뺀다.
+        예: 에어프라이어 → [에어, 프라이어]  (프라이·라이어는 프라이어에 포함 → 제외)
+        """
+        n = len(word)
+        spans: list[tuple[int, int, str]] = []
+        for length in range(n - 1, SUBWORD_MIN_LEN - 1, -1):
+            for start in range(0, n - length + 1):
+                piece = word[start:start + length]
+                if piece in self.index:
+                    spans.append((start, start + length, piece))
+        if not spans:
+            return []
+        spans.sort(key=lambda sp: (-(sp[1] - sp[0]), sp[0]))
+        kept: list[tuple[int, int, str]] = []
+        for start, end, piece in spans:
+            if any(ks <= start and end <= ke and (ke - ks) > (end - start) for ks, ke, _ in kept):
+                continue  # 더 긴 매칭에 완전히 포함됨
+            kept.append((start, end, piece))
+        if len(kept) > SUBWORD_MAX_PARTS:
+            longest = sorted(kept, key=lambda sp: (-(sp[1] - sp[0]), sp[0]))[:SUBWORD_MAX_PARTS]
+            kept = longest
+        kept.sort(key=lambda sp: sp[0])
+        return [piece for _, _, piece in kept]
+
+    def _weighted_average(self, items: list[tuple[int, float]]) -> np.ndarray | None:
+        """(행 인덱스, 가중치) 목록의 가중 평균 → L2 정규화 float32 벡터."""
+        acc = np.zeros(self.dims, dtype=np.float32)
+        total = 0.0
+        for idx, weight in items:
+            acc += np.float32(weight) * self.row_f32(idx)
+            total += float(weight)
+        if total <= 0.0:
+            return None
+        norm = float(np.linalg.norm(acc))
+        if not np.isfinite(norm) or norm < 1e-6:
+            return None
+        return (acc / norm).astype(np.float32, copy=False)
+
+    def resolve_word_vector(self, word: str) -> dict:
+        """단어 하나를 벡터로 해석한다 (추가 RAM 없이 필요한 행만 mmap 에서 읽음).
+
+        반환 딕셔너리:
+          word    정규화된 단어
+          method  "exact" | "subword" | "syllable" | "fallback"
+          approx  사전 정확 벡터가 아닌 추정치인지 (method != "exact")
+          resolved 벡터가 만들어졌는지 (fallback 이면 False, vector None)
+          vector  float32 벡터 (approx 벡터는 L2 정규화됨) 또는 None
+          parts   조합에 쓰인 사전 조각/음절 목록 (exact·fallback 은 [])
+        """
+        w = normalize_word(word)
+        if not w:
+            return {"word": w, "method": "fallback", "approx": True,
+                    "resolved": False, "vector": None, "parts": []}
+        cached = self._resolve_cache.get(w)
+        if cached is not None:
+            return cached
+
+        # ① 정규화 후 정확 일치 — 기존 float16 행을 그대로 쓴다.
+        idx = self.index.get(w)
+        if idx is not None:
+            res = {"word": w, "method": "exact", "approx": False, "resolved": True,
+                   "vector": self.row_f32(idx), "parts": []}
+            return self._remember_resolution(w, res)
+
+        # ② 최대 부분문자열 조합 (길이 2+), 길이**2.5 가중 평균
+        parts = self._maximal_subword_parts(w)
+        if parts:
+            vec = self._weighted_average(
+                [(self.index[p], float(len(p) ** SUBWORD_WEIGHT_POWER)) for p in parts]
+            )
+            if vec is not None:
+                uniq: list[str] = []
+                for p in parts:
+                    if p not in uniq:
+                        uniq.append(p)
+                res = {"word": w, "method": "subword", "approx": True, "resolved": True,
+                       "vector": vec, "parts": uniq}
+                return self._remember_resolution(w, res)
+
+        # ③ 한 글자(음절) 중 사전에 있는 것들의 평균
+        syllables = [ch for ch in w if not ch.isspace() and ch in self.index]
+        if syllables:
+            vec = self._weighted_average([(self.index[ch], 1.0) for ch in syllables])
+            if vec is not None:
+                uniq = []
+                for ch in syllables:
+                    if ch not in uniq:
+                        uniq.append(ch)
+                res = {"word": w, "method": "syllable", "approx": True, "resolved": True,
+                       "vector": vec, "parts": uniq}
+                return self._remember_resolution(w, res)
+
+        # ④ 아무 조각도 없음 — 벡터 없이 결정적 폴백 점수만
+        res = {"word": w, "method": "fallback", "approx": True,
+               "resolved": False, "vector": None, "parts": []}
+        return self._remember_resolution(w, res)
+
+    def _remember_resolution(self, word: str, res: dict) -> dict:
+        if len(self._resolve_cache) >= _RESOLVE_CACHE_MAX:
+            self._resolve_cache.clear()
+        self._resolve_cache[word] = res
+        return res
 
     def eligible_indices(self, pool_size: int) -> np.ndarray:
         """빈도 상위 pool_size 안에서 일상 단어 필터를 통과한 인덱스 배열(캐시)."""
@@ -362,6 +551,11 @@ class VectorStore:
         )
         self._eligible_cache[pool_size] = idxs
         return idxs
+
+
+def resolve_word_vector(store: "VectorStore", word: str) -> dict:
+    """모듈 수준 헬퍼: store.resolve_word_vector(word) 위임."""
+    return store.resolve_word_vector(word)
 
 
 def _supplied_key_ok(req, api_key: str) -> bool:
@@ -494,6 +688,8 @@ def create_app(
                 "ok": True,
                 "service": SERVICE_NAME,
                 "version": __version__,
+                "oov_fallback": OOV_FALLBACK,
+                "oov_methods": ["subword", "syllable", "fallback"],
                 "endpoints": [
                     "GET /health",
                     "GET /api/word/<word>",
@@ -510,7 +706,14 @@ def create_app(
         if not store.ready and not store.ensure_loaded():
             return json_error(503, "vectors_not_loaded", store.load_error or "vectors not loaded")
         return jsonify(
-            {"ok": True, "words": len(store.words), "dims": store.dims, "dtype": store.dtype}
+            {
+                "ok": True,
+                "words": len(store.words),
+                "dims": store.dims,
+                "dtype": store.dtype,
+                "version": __version__,
+                "oov_fallback": OOV_FALLBACK,
+            }
         )
 
     @app.get("/api/word/<path:word>")
@@ -547,32 +750,49 @@ def create_app(
         ib = store.index.get(b)
         exists_a = ia is not None
         exists_b = ib is not None
+        ra = store.resolve_word_vector(a)
+        rb = store.resolve_word_vector(b)
+        missing = []
+        if not exists_a:
+            missing.append(a)
+        if not exists_b and b not in missing:
+            missing.append(b)
         payload = {
             "ok": True,
+            "version": __version__,
             "a": a,
             "b": b,
             "cosine": None,
             "score": 0,
             "exists": {"a": exists_a, "b": exists_b},
+            "approx": bool(ra["approx"] or rb["approx"]),
+            "resolved": {"a": bool(ra["resolved"]), "b": bool(rb["resolved"])},
+            "resolve_method": {"a": ra["method"], "b": rb["method"]},
+            "parts": {"a": list(ra["parts"]), "b": list(rb["parts"])},
+            "missing": missing,
         }
-        if exists_a and exists_b:
-            if ia == ib:
+        va = ra["vector"]
+        vb = rb["vector"]
+        if va is not None and vb is not None:
+            if a == b:
                 cosine = 1.0
                 score = 100
+            elif ra["method"] == "exact" and rb["method"] == "exact":
+                # 사전 단어끼리: 기존 v2.0.0 과 완전히 같은 계산 (행 두 개만 float32 로 읽어 내적)
+                cosine = float(np.dot(va, vb))
+                cosine = max(-1.0, min(1.0, cosine))
+                score = cosine_to_score(cosine)
             else:
-                # 행 두 개만 float32 로 읽어 내적 (float16 저장 → float32 계산)
-                cosine = float(np.dot(store.row_f32(ia), store.row_f32(ib)))
+                # 한쪽 이상이 OOV 추정 벡터(subword/syllable) — 모두 단위 벡터
+                cosine = float(np.dot(va, vb))
                 cosine = max(-1.0, min(1.0, cosine))
                 score = cosine_to_score(cosine)
             payload["cosine"] = round(cosine, 4)
             payload["score"] = int(score)
         else:
-            missing = []
-            if not exists_a:
-                missing.append(a)
-            if not exists_b and b not in missing:
-                missing.append(b)
-            payload["missing"] = missing
+            # 둘 중 하나라도 벡터를 못 만들면(④ fallback) 결정적 문자열 기반 점수
+            payload["cosine"] = None
+            payload["score"] = int(fallback_pair_score(a, b))
         return jsonify(payload)
 
     @app.get("/api/nearest")
@@ -587,16 +807,27 @@ def create_app(
         if kerr is not None:
             return kerr
         idx = store.index.get(w)
-        if idx is None:
-            return json_error(404, "word_not_found", f"'{w}' 는 사전에 없습니다.", word=w)
+        res = store.resolve_word_vector(w)
+        if idx is None and not res["resolved"]:
+            return json_error(
+                404, "word_not_found",
+                f"'{w}' 는 사전에 없고 조각으로도 벡터를 만들 수 없습니다.", word=w,
+            )
         n = len(store.words)
+        approx = bool(res["approx"])
         if n <= 1:
-            return jsonify({"ok": True, "word": w, "k": 0, "neighbors": []})
+            return jsonify({"ok": True, "word": w, "k": 0, "neighbors": [],
+                            "approx": approx, "resolve_method": res["method"],
+                            "parts": list(res["parts"])})
 
         # 전체 단어와의 코사인을 chunk 단위 float32 계산으로 구한다 (메모리 절약)
-        sims = store.scan_scores(idx)
-        sims[idx] = -np.inf
-        take = min(k, n - 1)
+        if idx is not None:
+            sims = store.scan_scores(idx)
+            sims[idx] = -np.inf
+            take = min(k, n - 1)
+        else:
+            sims = store.scan_scores_vec(res["vector"])
+            take = min(k, n)
         # 점수 내림차순, 동점이면 빈도 순위(idx) 오름차순으로 결정적 정렬
         order = np.lexsort((np.arange(n), -sims))[:take]
         neighbors = []
@@ -611,7 +842,10 @@ def create_app(
                     "rank": j + 1,
                 }
             )
-        return jsonify({"ok": True, "word": w, "k": take, "neighbors": neighbors})
+        return jsonify({
+            "ok": True, "word": w, "k": take, "neighbors": neighbors,
+            "approx": approx, "resolve_method": res["method"], "parts": list(res["parts"]),
+        })
 
     @app.get("/api/candidates")
     def api_candidates():
@@ -671,8 +905,13 @@ def create_app(
             return json_error(400, "bad_request", "'strategy' 는 random, top, middle 중 하나여야 합니다.")
 
         idx = store.index.get(w)
-        if idx is None:
-            return json_error(404, "word_not_found", f"'{w}' 는 사전에 없습니다.", word=w)
+        res = store.resolve_word_vector(w)
+        if idx is None and not res["resolved"]:
+            return json_error(
+                404, "word_not_found",
+                f"'{w}' 는 사전에 없고 조각으로도 벡터를 만들 수 없습니다.", word=w,
+            )
+        approx = bool(res["approx"])
 
         exclude = {
             normalize_word(item)
@@ -682,10 +921,14 @@ def create_app(
         exclude.add(w)
 
         n = len(store.words)
-        sims = store.scan_scores(idx)
+        if idx is not None:
+            sims = store.scan_scores(idx)
+        else:
+            sims = store.scan_scores_vec(res["vector"])
         scores = cosines_to_scores(sims.astype(np.float64))
         valid = np.ones(n, dtype=bool)
-        valid[idx] = False
+        if idx is not None:
+            valid[idx] = False
         for ex in exclude:
             j = store.index.get(ex)
             if j is not None:
@@ -727,6 +970,7 @@ def create_app(
                 "min": lo,
                 "max": hi,
                 "candidates": 0,
+                "approx": approx,
             }
             if best is not None:
                 payload["closest_outside_band"] = best
@@ -756,6 +1000,9 @@ def create_app(
                 "strategy": strategy,
                 "candidates": int(cand.size),
                 "excluded": sorted(exclude),
+                "approx": approx,
+                "resolve_method": res["method"],
+                "parts": list(res["parts"]),
             }
         )
 
