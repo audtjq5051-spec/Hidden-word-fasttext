@@ -8,13 +8,18 @@ data/words.txt 를 읽어 단어/유사도/가까운 단어/후보/힌트 API �
 전체 단어 스캔(nearest/hint)은 chunk 단위로 float32 로 바꿔 계산하므로
 Render 무료 플랜(512 MB)에서도 30만 단어가 여유 있게 돈다.
 
-v2.1.0 — 사전에 없는 단어(OOV)도 항상 점수가 나온다.
+v2.2.0 — 사전에 없는 단어(OOV)도 항상 점수가 나온다.
   · 사전 등재 단어는 기존 float16 행을 그대로 쓴다 (approx false, method "exact").
+    (정확 일치 단어는 위키백과 API 를 절대 부르지 않는다 — 지연 0ms 유지.)
   · OOV 는 resolve_word_vector() 가 필요한 행만 읽어 벡터를 만든다.
+      ① (v2.2.0) 한국어 위키백과 요약(description + extract 앞 1~2문장)에서
+         사전에 있는 핵심 단어 10~20개의 벡터를 가중 평균 → method "wiki" (parts 최대 5개)
+         · 실패·타임아웃·유효 토큰 부족 시 예외 없이 아래 ②③④ 로 폴백(fail-open)
+         · 결과는 메모리 LRU(최대 512개), 실패/미존재는 음수 캐시(TTL 10분)에 보관
       ② 사전에 있는 최대 부분문자열(2글자+) 조합 → method "subword" (parts 표시)
       ③ 2글자+ 조각이 없으면 사전에 있는 한 글자(음절) 평균 → method "syllable"
       ④ 아무 조각도 없으면 자모/문자 바이그램 기반 결정적 폴백 점수 → method "fallback"
-    (②③은 L2 정규화한 float32 벡터로 코사인 계산, ④는 cosine null + 5~20점대 일관 점수.)
+    (①②③은 L2 정규화한 float32 벡터로 코사인 계산, ④는 cosine null + 5~20점대 일관 점수.)
 
 환경변수:
     DATA_DIR         vectors.npy · words.txt 가 있는 폴더 (기본 ./data)
@@ -25,6 +30,7 @@ v2.1.0 — 사전에 없는 단어(OOV)도 항상 점수가 나온다.
                      예: "https://hidden-word.example.com,https://pickle.example.com"
     LOG_LEVEL        로그 수준 (기본 INFO)
     SCAN_CHUNK_ROWS  전체 단어 스캔 시 한 번에 float32 로 바꾸는 행 수 (기본 16384)
+    WIKI_FALLBACK    OOV 위키백과 요약 보강 사용 여부 (기본 "1", "0"이면 비활성화)
 
 직접 실행:
     python3 server.py
@@ -35,6 +41,7 @@ v2.1.0 — 사전에 없는 단어(OOV)도 항상 점수가 나온다.
 from __future__ import annotations
 
 import hmac
+import json
 import logging
 import os
 import random
@@ -42,12 +49,16 @@ import re
 import threading
 import time
 import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
 from flask import Flask, jsonify, request
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 SERVICE_NAME = "hidden-word-similarity"
 OOV_FALLBACK = True
 VECTORS_FILENAME = "vectors.npy"
@@ -207,6 +218,194 @@ OOV_FALLBACK_MIN_SCORE = 5
 OOV_FALLBACK_MAX_SCORE = 90     # 서로 다른 두 단어의 폴백 점수 상한 (동일 단어는 100)
 _RESOLVE_CACHE_MAX = 1024
 
+# ---------------------------------------------------------------------------
+# OOV 위키백과 요약 보강 — v2.2.0
+# ---------------------------------------------------------------------------
+# 정확 일치(store.index) 단어는 절대 거치지 않는다. OOV 단어에 한해서만
+# 한국어 위키백과 REST 요약을 받아, 요약에 나온 사전 단어들의 벡터를 가중 평균한다.
+# 네트워크 오류·타임아웃·토큰 부족은 모두 "결과 없음"으로 처리해 기존
+# subword → syllable → fallback 폴백으로 자연스럽게 이어진다 (fail-open).
+WIKI_FALLBACK_ENV = "WIKI_FALLBACK"
+WIKI_DEFAULT_ENABLED = True
+WIKI_USER_AGENT = "HiddenWordSimilarityServer/2.2 (Korean word similarity API)"
+WIKI_SUMMARY_URL = "https://ko.wikipedia.org/api/rest_v1/page/summary/"
+WIKI_SEARCH_URL = "https://ko.wikipedia.org/w/api.php"
+WIKI_REQUEST_TIMEOUT_SECONDS = 2.0
+WIKI_TOTAL_BUDGET_SECONDS = 3.5
+WIKI_MAX_RESPONSE_BYTES = 262144
+WIKI_CACHE_MAX = 512
+WIKI_NEG_TTL_SECONDS = 600.0      # 미존재/실패 음수 캐시 10분
+WIKI_POS_TTL_SECONDS = 21600.0    # 성공 결과 캐시 6시간
+WIKI_MAX_SENTENCES = 2
+WIKI_DESCRIPTION_WEIGHT = 2.0
+WIKI_SENTENCE_WEIGHTS = (1.0, 0.65)
+WIKI_COMPOUND_WEIGHT = 0.8
+WIKI_TOP_TERMS = 15                # 벡터 평균에 쓰는 상위 사전 단어 수 (10~20)
+WIKI_PARTS_MAX = 5                 # 응답 parts 에 표시하는 핵심 키워드 최대 수
+
+# 위키 요약에서 흔히 나오는 기능성 단어 (EVERYDAY_STOPWORDS 보강)
+WIKI_EXTRA_STOPWORDS: set[str] = {
+    "위키백과", "백과사전", "문서", "항목", "출처", "각주", "링크", "분류",
+    "의해", "의한", "대해", "통해", "위해", "따라", "인해", "관해", "관한",
+    "것으로", "때문", "다만", "또는", "및", "등",
+}
+
+# 토큰 끝에 붙은 조사·어미(긴 것부터 시도). 사전에 없는 토큰에서 한 번만 떼어 낸다.
+WIKI_SUFFIXES: tuple[str, ...] = tuple(sorted({
+    # 조사·복합 조사
+    "에서는", "에서도", "에서의", "에서부터", "에게는", "에게도", "에게서",
+    "으로부터", "으로서", "으로써", "으로는", "으로도", "까지는", "부터는",
+    "한테서", "한테는", "한테도", "보다는", "처럼은", "이라는", "이라고",
+    "이라도", "이라서", "이란", "이라는", "라는", "라고", "라도", "라서",
+    "이나", "든지", "에서는", "으로", "에게", "한테", "께서", "에서",
+    "까지", "부터", "보다", "처럼", "같이", "마다", "밖에", "대로",
+    "은", "는", "이", "가", "을", "를", "의", "에", "께", "로", "와",
+    "과", "도", "만", "야", "아", "여", "라",
+    # 서술어 어미
+    "입니다", "습니다", "합니다", "됩니다", "였습니다", "했습니다",
+    "이었습니다", "아닙니다", "이었다", "였다", "이다", "아니다", "하며",
+    "하면서", "했던", "되던", "있는", "없는", "하는", "되는", "같은",
+    "다른", "많은", "위한", "대한", "통한", "관한", "따른", "인한",
+    "적으로", "적인", "화된", "스럽다", "답다", "지만", "면서", "는데",
+    "하였다", "되었다", "되었고", "되었으며", "했고", "했으며", "했지만",
+    "하여", "해서", "하면", "하지", "하기", "한다", "했다", "된다",
+    "됐다", "하다", "되다", "있다", "없다", "같다", "되어", "인",
+}, key=lambda s: (-len(s), s)))
+# '이'·'가' 처럼 명사 끝글자와 겹치기 쉬운 조사는 토큰 자체가 사전에 없을 때만 뗀다
+# (예: 고양이 는 그대로, 가수는 → 가수).
+WIKI_AMBIGUOUS_SUFFIXES: frozenset[str] = frozenset({"이", "가", "야", "아", "여", "라"})
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    """환경변수 불리언 해석. 비어 있으면 default, '0/false/no/off/n' 이면 False."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off", "n"}
+
+
+def wiki_http_get(url: str, timeout: float) -> tuple[int, bytes]:
+    """위키백과 API GET 요청 (표준 라이브러리 urllib). (status, body bytes) 반환.
+
+    HTTP 오류(404 등)는 상태 코드로 돌려주고, 네트워크 오류·타임아웃은 예외로 올린다.
+    부르는 쪽(_wiki_json_get)이 예외를 모두 잡아 fail-open 으로 처리한다.
+    """
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": WIKI_USER_AGENT,
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=float(timeout)) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            body = resp.read(WIKI_MAX_RESPONSE_BYTES)
+            return status, bytes(body or b"")
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), b""
+
+
+def _split_wiki_sentences(text: str) -> list[str]:
+    """위키 extract 를 문장 단위로 나눈다 (마침표·물음표·느낌표·줄바꿈 기준)."""
+    if not text:
+        return []
+    parts = re.split(r"(?<=[.!?。！？])\s+|\n+", str(text).strip())
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _wiki_title_matches(word: str, title: str) -> bool:
+    """검색 결과 제목이 입력 단어와 같은 대상을 가리키는지 보수적으로 판단."""
+    a = normalize_word(word).replace(" ", "").lower()
+    b = normalize_word(title).replace(" ", "").lower()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if len(a) >= 2 and (a in b or b in a):
+        return True
+    return char_bigram_dice(a, b) >= 0.6
+
+
+def _wiki_json_get(fetcher, url: str, deadline: float):
+    """남은 예산 안에서 GET → JSON 파싱. 실패하면 None (예외 없음)."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.15:
+        return None
+    timeout = min(WIKI_REQUEST_TIMEOUT_SECONDS, remaining)
+    try:
+        status, body = fetcher(url, timeout)
+    except Exception:  # noqa: BLE001 — 타임아웃·네트워크 오류는 모두 미스로 처리
+        return None
+    if status != 200 or not body:
+        return None
+    try:
+        text = body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else str(body)
+        payload = json.loads(text)
+    except Exception:  # noqa: BLE001
+        return None
+    return payload
+
+
+def _wiki_summary_fields(payload) -> dict | None:
+    """REST 요약 JSON 에서 description/extract 를 꺼낸다. 둘 다 비면 None."""
+    if not isinstance(payload, dict):
+        return None
+    description = payload.get("description")
+    extract = payload.get("extract")
+    description = description.strip() if isinstance(description, str) else ""
+    extract = extract.strip() if isinstance(extract, str) else ""
+    if not description and not extract:
+        return None
+    title = payload.get("title")
+    return {
+        "title": title if isinstance(title, str) else "",
+        "description": description,
+        "extract": extract,
+    }
+
+
+def _wiki_fetch_evidence(fetcher, word: str, deadline: float) -> dict | None:
+    """위키백과에서 word 의 요약 근거(description·extract)를 가져온다.
+
+    1) REST 요약 /page/summary/<urlencoded word> (타임아웃 ~2초)
+    2) 404·빈 요약이면 MediaWiki search 로 제목을 1회 찾고, 제목이 word 와
+       충분히 비슷할 때만 그 제목의 요약을 한 번 더 조회한다.
+    전체 예산(deadline)을 넘기지 않는다.
+    """
+    summary_url = WIKI_SUMMARY_URL + urllib.parse.quote(word, safe="")
+    payload = _wiki_json_get(fetcher, summary_url, deadline)
+    fields = _wiki_summary_fields(payload)
+    if fields is not None:
+        return fields
+
+    # 선택적: MediaWiki search 1회
+    if deadline - time.monotonic() <= 0.3:
+        return None
+    query = urllib.parse.urlencode({
+        "action": "query",
+        "list": "search",
+        "srsearch": word,
+        "srlimit": "1",
+        "format": "json",
+        "utf8": "1",
+    })
+    payload = _wiki_json_get(fetcher, WIKI_SEARCH_URL + "?" + query, deadline)
+    if not isinstance(payload, dict):
+        return None
+    try:
+        title = payload["query"]["search"][0]["title"]
+    except (KeyError, IndexError, TypeError):
+        return None
+    if not isinstance(title, str) or not _wiki_title_matches(word, title):
+        return None
+    if normalize_word(title) == normalize_word(word):
+        return None  # 방금 요약이 없던 같은 제목을 다시 부르지 않는다
+    if deadline - time.monotonic() <= 0.2:
+        return None
+    payload2 = _wiki_json_get(fetcher, WIKI_SUMMARY_URL + urllib.parse.quote(title, safe=""), deadline)
+    return _wiki_summary_fields(payload2)
+
 # 한글 자모 토큰: 초성 L, 중성 V, 종성 T. 그 밖의 문자는 글자 그대로.
 _HANGUL_CHO = ["L%02d" % i for i in range(19)]
 _HANGUL_JUNG = ["V%02d" % i for i in range(21)]
@@ -284,7 +483,7 @@ class VectorStore:
     전체 단어를 훑는 nearest/hint 는 SCAN_CHUNK_ROWS 행씩 float32 로 바꿔 계산한다.
     """
 
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, wiki_fallback: bool | None = None, wiki_fetcher=None):
         self.data_dir = Path(data_dir)
         self.vectors: np.ndarray | None = None  # (N, dims) float16 memmap, 행마다 L2 정규화
         self.words: list[str] = []
@@ -299,6 +498,14 @@ class VectorStore:
         self._lock = threading.Lock()
         self._eligible_cache: dict[int, np.ndarray] = {}
         self._resolve_cache: dict[str, dict] = {}
+        self._resolve_expiry: dict[str, float] = {}
+        self.wiki_fallback: bool = (
+            _env_flag(WIKI_FALLBACK_ENV, WIKI_DEFAULT_ENABLED)
+            if wiki_fallback is None else bool(wiki_fallback)
+        )
+        self.wiki_fetcher = wiki_fetcher
+        self._wiki_cache: "OrderedDict[str, dict]" = OrderedDict()
+        self._wiki_lock = threading.Lock()
 
     @property
     def path(self) -> Path:
@@ -481,11 +688,11 @@ class VectorStore:
 
         반환 딕셔너리:
           word    정규화된 단어
-          method  "exact" | "subword" | "syllable" | "fallback"
+          method  "exact" | "wiki" | "subword" | "syllable" | "fallback"
           approx  사전 정확 벡터가 아닌 추정치인지 (method != "exact")
           resolved 벡터가 만들어졌는지 (fallback 이면 False, vector None)
           vector  float32 벡터 (approx 벡터는 L2 정규화됨) 또는 None
-          parts   조합에 쓰인 사전 조각/음절 목록 (exact·fallback 은 [])
+          parts   조합에 쓰인 사전 조각/음절/위키 키워드 목록 (exact·fallback 은 [])
         """
         w = normalize_word(word)
         if not w:
@@ -493,14 +700,31 @@ class VectorStore:
                     "resolved": False, "vector": None, "parts": []}
         cached = self._resolve_cache.get(w)
         if cached is not None:
-            return cached
+            expiry = self._resolve_expiry.get(w)
+            if expiry is None or time.monotonic() < expiry:
+                return cached
+            self._resolve_cache.pop(w, None)
+            self._resolve_expiry.pop(w, None)
 
-        # ① 정규화 후 정확 일치 — 기존 float16 행을 그대로 쓴다.
+        # ① 정규화 후 정확 일치 — 기존 float16 행을 그대로 쓴다 (위키백과 미호출, 0ms).
         idx = self.index.get(w)
         if idx is not None:
             res = {"word": w, "method": "exact", "approx": False, "resolved": True,
                    "vector": self.row_f32(idx), "parts": []}
             return self._remember_resolution(w, res)
+
+        # ①-b (v2.2.0) OOV 위키백과 요약 보강 — 실패하면 아래 기존 폴백으로 이어진다.
+        wiki_enabled = bool(self.wiki_fallback)
+        if wiki_enabled:
+            wiki = self._resolve_via_wiki(w)
+            if wiki is not None:
+                res = {"word": w, "method": "wiki", "approx": True, "resolved": True,
+                       "vector": wiki["vector"], "parts": list(wiki["parts"])}
+                return self._remember_resolution(w, res)
+
+        # wiki 를 시도했는데 결과가 없으면 음수 TTL 동안만 폴백 해석을 캐시한다
+        # (TTL 이 지나면 같은 단어를 다시 위키백과에 물어볼 수 있게).
+        fallback_expiry = (time.monotonic() + WIKI_NEG_TTL_SECONDS) if wiki_enabled else None
 
         # ② 최대 부분문자열 조합 (길이 2+), 길이**2.5 가중 평균
         parts = self._maximal_subword_parts(w)
@@ -515,7 +739,7 @@ class VectorStore:
                         uniq.append(p)
                 res = {"word": w, "method": "subword", "approx": True, "resolved": True,
                        "vector": vec, "parts": uniq}
-                return self._remember_resolution(w, res)
+                return self._remember_resolution(w, res, fallback_expiry)
 
         # ③ 한 글자(음절) 중 사전에 있는 것들의 평균
         syllables = [ch for ch in w if not ch.isspace() and ch in self.index]
@@ -528,17 +752,122 @@ class VectorStore:
                         uniq.append(ch)
                 res = {"word": w, "method": "syllable", "approx": True, "resolved": True,
                        "vector": vec, "parts": uniq}
-                return self._remember_resolution(w, res)
+                return self._remember_resolution(w, res, fallback_expiry)
 
         # ④ 아무 조각도 없음 — 벡터 없이 결정적 폴백 점수만
         res = {"word": w, "method": "fallback", "approx": True,
                "resolved": False, "vector": None, "parts": []}
-        return self._remember_resolution(w, res)
+        return self._remember_resolution(w, res, fallback_expiry)
 
-    def _remember_resolution(self, word: str, res: dict) -> dict:
+    # -------------------------------------------------- 위키백과 요약 보강
+    def _wiki_keyword_weights(self, description: str, extract: str) -> dict[str, float]:
+        """위키 요약(description + extract 앞 1~2문장)에서 사전 단어 후보와 가중치를 모은다."""
+        weights: dict[str, float] = {}
+
+        def add(candidate: str, weight: float) -> None:
+            if candidate in WIKI_EXTRA_STOPWORDS:
+                return
+            if candidate in self.index and is_everyday_candidate(candidate):
+                weights[candidate] = weights.get(candidate, 0.0) + float(weight)
+
+        units: list[tuple[str, float]] = []
+        if description:
+            units.append((description, WIKI_DESCRIPTION_WEIGHT))
+        sentences = _split_wiki_sentences(extract)[:WIKI_MAX_SENTENCES]
+        for i, sentence in enumerate(sentences):
+            base = WIKI_SENTENCE_WEIGHTS[min(i, len(WIKI_SENTENCE_WEIGHTS) - 1)]
+            units.append((sentence, base))
+
+        for text, unit_weight in units:
+            # 숫자·영문에 붙은 한글 조각(예: '4인조'의 '인조')은 토큰으로 잡지 않는다.
+            tokens = re.findall(r"(?<![0-9A-Za-z])[가-힣]+(?![0-9A-Za-z])", text)
+            clean_tokens: list[str] = []
+            for token in tokens:
+                stem = None
+                for suffix in WIKI_SUFFIXES:
+                    if token.endswith(suffix) and len(token) - len(suffix) >= 2:
+                        if token in self.index and suffix in WIKI_AMBIGUOUS_SUFFIXES:
+                            break
+                        stem = token[: -len(suffix)]
+                        break
+                if stem is not None and stem in self.index and (
+                    stem not in WIKI_EXTRA_STOPWORDS and is_everyday_candidate(stem)
+                ):
+                    # 조사·어미를 떼어 낸 어간이 사전 단어면 어간을 쓴다 (대한민국의 → 대한민국)
+                    add(stem, unit_weight)
+                else:
+                    if token in self.index:
+                        add(token, unit_weight)
+                    if stem is None and token in self.index:
+                        clean_tokens.append(token)
+            # 띄어 쓴 인접 토큰을 붙인 합성어도 사전에 있으면 후보로 (예: 걸 그룹 → 걸그룹)
+            for left, right in zip(clean_tokens, clean_tokens[1:]):
+                compound = left + right
+                if 3 <= len(compound) <= 6:
+                    add(compound, unit_weight * WIKI_COMPOUND_WEIGHT)
+        return weights
+
+    def _wiki_terms_to_result(self, weights: dict[str, float]) -> dict | None:
+        """후보 가중치 상위 10~20개 벡터의 가중 평균 → L2 정규화 벡터 + parts(최대 5개)."""
+        if not weights:
+            return None
+        ranked = sorted(weights.items(), key=lambda kv: (-kv[1], -len(kv[0]), kv[0]))[:WIKI_TOP_TERMS]
+        items = [(self.index[term], weight) for term, weight in ranked if term in self.index]
+        if not items:
+            return None
+        vec = self._weighted_average(items)
+        if vec is None:
+            return None
+        return {
+            "vector": vec,
+            "parts": [term for term, _ in ranked[:WIKI_PARTS_MAX]],
+        }
+
+    def _resolve_via_wiki(self, word: str) -> dict | None:
+        """OOV 단어를 위키백과 요약으로 해석한다. 캐시(LRU 512 + 음수 TTL) 포함, 예외 없음."""
+        now = time.monotonic()
+        with self._wiki_lock:
+            entry = self._wiki_cache.get(word)
+            if entry is not None:
+                if now < entry["expires"]:
+                    self._wiki_cache.move_to_end(word)
+                    return entry["result"]
+                self._wiki_cache.pop(word, None)
+
+        result: dict | None = None
+        try:
+            fetcher = self.wiki_fetcher or wiki_http_get
+            deadline = time.monotonic() + WIKI_TOTAL_BUDGET_SECONDS
+            evidence = _wiki_fetch_evidence(fetcher, word, deadline)
+            if evidence is not None:
+                weights = self._wiki_keyword_weights(evidence["description"], evidence["extract"])
+                result = self._wiki_terms_to_result(weights)
+        except Exception as exc:  # noqa: BLE001 — 어떤 오류도 fail-open
+            logger.debug("위키백과 보강 실패 (%s): %s", word, exc)
+            result = None
+
+        finished = time.monotonic()
+        ttl = WIKI_POS_TTL_SECONDS if result is not None else WIKI_NEG_TTL_SECONDS
+        with self._wiki_lock:
+            self._wiki_cache[word] = {
+                "result": result,
+                "expires": finished + ttl,
+                "status": "hit" if result is not None else "miss",
+            }
+            self._wiki_cache.move_to_end(word)
+            while len(self._wiki_cache) > WIKI_CACHE_MAX:
+                self._wiki_cache.popitem(last=False)
+        return result
+
+    def _remember_resolution(self, word: str, res: dict, expiry: float | None = None) -> dict:
         if len(self._resolve_cache) >= _RESOLVE_CACHE_MAX:
             self._resolve_cache.clear()
+            self._resolve_expiry.clear()
         self._resolve_cache[word] = res
+        if expiry is None:
+            self._resolve_expiry.pop(word, None)
+        else:
+            self._resolve_expiry[word] = expiry
         return res
 
     def eligible_indices(self, pool_size: int) -> np.ndarray:
@@ -581,8 +910,10 @@ def create_app(
     api_key=None,
     allowed_origins=None,
     load_now: bool = True,
+    wiki_fallback=None,
+    wiki_fetcher=None,
 ) -> Flask:
-    """Flask 앱 생성. 인자를 주지 않으면 환경변수(DATA_DIR / API_KEY / ALLOWED_ORIGINS)를 읽는다."""
+    """Flask 앱 생성. 인자를 주지 않으면 환경변수(DATA_DIR / API_KEY / ALLOWED_ORIGINS / WIKI_FALLBACK)를 읽는다."""
     data_dir_value = data_dir if data_dir is not None else os.environ.get("DATA_DIR", "./data")
     api_key_raw = api_key if api_key is not None else os.environ.get("API_KEY", "")
     api_key_value = (api_key_raw or "").strip()
@@ -592,7 +923,7 @@ def create_app(
     allow_any_origin = "*" in origin_items or not origin_items
     allowed_set = {item for item in origin_items if item != "*"}
 
-    store = VectorStore(data_dir_value)
+    store = VectorStore(data_dir_value, wiki_fallback=wiki_fallback, wiki_fetcher=wiki_fetcher)
     if load_now:
         store.ensure_loaded()
 
@@ -603,6 +934,7 @@ def create_app(
     app.config["STORE"] = store
     app.config["API_KEY"] = api_key_value
     app.config["ALLOWED_ORIGINS"] = origins_raw
+    app.config["WIKI_FALLBACK"] = bool(store.wiki_fallback)
 
     # ------------------------------------------------------------------ helpers
     def json_error(status: int, code: str, message: str, **extra):
@@ -691,7 +1023,8 @@ def create_app(
                 "service": SERVICE_NAME,
                 "version": __version__,
                 "oov_fallback": OOV_FALLBACK,
-                "oov_methods": ["subword", "syllable", "fallback"],
+                "wiki_fallback": bool(store.wiki_fallback),
+                "oov_methods": (["wiki"] if store.wiki_fallback else []) + ["subword", "syllable", "fallback"],
                 "endpoints": [
                     "GET /health",
                     "GET /api/word/<word>",
@@ -715,6 +1048,7 @@ def create_app(
                 "dtype": store.dtype,
                 "version": __version__,
                 "oov_fallback": OOV_FALLBACK,
+                "wiki_fallback": bool(store.wiki_fallback),
             }
         )
 

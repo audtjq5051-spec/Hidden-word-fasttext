@@ -22,8 +22,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 import unicodedata
+import urllib.parse
 from pathlib import Path
 
 import numpy as np
@@ -51,8 +53,11 @@ GARBAGE = ["hello", "abc123", "12345", "가나다1", "사과!", "ㄱㄴㄷ", "�
 # '에어프라이어' → 에어 + 프라이어 로 풀리고, '프라이' 는 '프라이어' 안에 들어가 제외된다.
 SUBWORD = ["에어", "프라이", "프라이어", "튀김", "키위", "주스", "위주"]
 NATURE_LIKE = NATURE + SUBWORD
+# v2.2.0 위키백과 요약 보강 테스트용 사전 단어 — 모두 같은 주제 축(6)을 공유한다.
+# ('뉴진스' 같은 OOV 단어의 위키 요약에 이 단어들이 나오면 벡터가 이 축으로 모여야 한다.)
+WIKI_DICT = ["아이돌", "걸그룹", "그룹", "대한민국", "가수", "음악", "노래", "여성"]
 
-VALID_WORDS = FRUIT + ANIMAL + VEHICLE + NATURE + ADJECTIVES + SINGLES + TIGHT + UNRELATED + [VALID_12] + SUBWORD
+VALID_WORDS = FRUIT + ANIMAL + VEHICLE + NATURE + ADJECTIVES + SINGLES + TIGHT + UNRELATED + [VALID_12] + SUBWORD + WIKI_DICT
 assert len(VALID_WORDS) == len(set(VALID_WORDS)), "테스트 단어 중복"
 
 # 300,000 × 300 float16 메모리 벤치마크 설정
@@ -118,6 +123,8 @@ def build_synthetic_vec_lines() -> tuple[list[str], dict[str, np.ndarray]]:
     add(VALID_12, random_vec())
     for w in SUBWORD:
         add(w, topic_vec(3, 0.30, range(4, DIM)))
+    for w in WIKI_DICT:
+        add(w, topic_vec(6, 0.15, range(7, DIM)))
     for token in GARBAGE + [INVALID_13]:
         add(token, random_vec())
     add("사과", random_vec())  # 중복 → 무시돼야 함
@@ -179,9 +186,11 @@ os.environ["DATA_DIR"] = data_dir
 os.environ.pop("API_KEY", None)
 os.environ["ALLOWED_ORIGINS"] = "*"
 os.environ.pop("SCAN_CHUNK_ROWS", None)
+os.environ.pop("WIKI_FALLBACK", None)
 sys.path.insert(0, server_dir)
 t0 = time.perf_counter()
 import server
+server.wiki_http_get = lambda url, timeout: (404, b"")  # 벤치마크는 오프라인 고정
 load_s = time.perf_counter() - t0
 store = server.app.config["STORE"]
 words = store.words
@@ -327,9 +336,17 @@ def main() -> int:
         os.environ["DATA_DIR"] = str(data_dir)
         os.environ.pop("API_KEY", None)
         os.environ["ALLOWED_ORIGINS"] = "*"
+        os.environ.pop("WIKI_FALLBACK", None)  # 기본값(켜짐) 확인용
         spec = importlib.util.spec_from_file_location("hidden_word_server", SERVER)
         server = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(server)
+        # 기존 OOV 테스트들은 실제 네트워크 없이 돌도록 기본 fetcher 를 404 mock 으로 바꿔 둔다.
+        real_wiki_http_get = server.wiki_http_get
+        wiki_calls: list[str] = []
+        def _default_wiki_404(url, timeout):
+            wiki_calls.append(url)
+            return 404, b""
+        server.wiki_http_get = _default_wiki_404
         check(server.app.config["API_KEY"] == "", "모듈 앱: API_KEY 미설정(열린 상태)")
         client = server.app.test_client()
         store = server.app.config["STORE"]
@@ -356,9 +373,9 @@ def main() -> int:
         check(
             r.status_code == 200
             and body == {"ok": True, "words": len(VALID_WORDS), "dims": DIM, "dtype": "float16",
-                         "version": "2.1.0", "oov_fallback": True},
+                         "version": "2.2.0", "oov_fallback": True, "wiki_fallback": True},
             f"/health 응답 {body}")
-        check(server.__version__ == "2.1.0", "server.__version__ == 2.1.0")
+        check(server.__version__ == "2.2.0", "server.__version__ == 2.2.0")
         check(r.headers.get("Access-Control-Allow-Origin") == "*", "기본 CORS: Access-Control-Allow-Origin: *")
         check("application/json" in r.headers.get("Content-Type", ""), "/health JSON Content-Type")
 
@@ -372,7 +389,7 @@ def main() -> int:
         r = client.get("/")
         root_body = jget(r)
         check(r.status_code == 200 and root_body.get("service") == "hidden-word-similarity", "GET / 서비스 정보")
-        check(root_body.get("version") == "2.1.0" and root_body.get("oov_fallback") is True, f"GET / version 2.1.0 + oov_fallback true: {root_body.get('version')}/{root_body.get('oov_fallback')}")
+        check(root_body.get("version") == "2.2.0" and root_body.get("oov_fallback") is True and root_body.get("wiki_fallback") is True, f"GET / version 2.2.0 + oov_fallback/wiki_fallback true: {root_body.get('version')}/{root_body.get('oov_fallback')}/{root_body.get('wiki_fallback')}")
         r = client.get("/api/does-not-exist")
         body = jget(r)
         check(r.status_code == 404 and body.get("ok") is False and body.get("error") == "not_found", "없는 주소 → 404 JSON")
@@ -560,6 +577,265 @@ def main() -> int:
         r = client.get("/api/similarity", query_string={"a": "사과"})
         body = jget(r)
         check(r.status_code == 400 and body["ok"] is False and body["error"] == "bad_request", "b 누락 → 400 bad_request")
+
+        # ── v2.2.0: OOV 위키백과 요약 보강 (가짜 HTTP 응답) ──
+        print("      · 위키백과 보강(v2.2.0) mock 검증")
+        check(
+            server.WIKI_REQUEST_TIMEOUT_SECONDS <= 2.0 and server.WIKI_TOTAL_BUDGET_SECONDS <= 3.5
+            and server.WIKI_CACHE_MAX == 512 and 600 <= server.WIKI_NEG_TTL_SECONDS <= 3600,
+            f"위키 설정: 요청 타임아웃 {server.WIKI_REQUEST_TIMEOUT_SECONDS}s · 총 예산 {server.WIKI_TOTAL_BUDGET_SECONDS}s · 캐시 {server.WIKI_CACHE_MAX} · 음수 TTL {server.WIKI_NEG_TTL_SECONDS:.0f}s",
+        )
+        # 1) 정확 일치 단어는 위키백과를 절대 부르지 않는다
+        wiki_calls.clear()
+        exact_pair = jget(client.get("/api/similarity", query_string={"a": "사과", "b": "포도"}))
+        check(
+            len(wiki_calls) == 0 and exact_pair["resolve_method"] == {"a": "exact", "b": "exact"}
+            and exact_pair["approx"] is False and exact_pair["parts"] == {"a": [], "b": []},
+            "정확 일치(사과·포도)는 위키백과 API 미호출 · exact/approx false 유지",
+        )
+        # 2) mock 위키백과 응답
+        WIKI_PAGES = {
+            "뉴진스": {
+                "title": "뉴진스",
+                "description": "대한민국의 4인조 걸 그룹",
+                "extract": "뉴진스는 대한민국의 걸그룹이다. 아이돌 그룹으로 활동하며 음악을 한다.",
+            },
+        }
+        wiki_fetch_log: list[tuple[str, float]] = []
+
+        def fake_wiki_fetch(url, timeout):
+            wiki_fetch_log.append((url, timeout))
+            if url.startswith(server.WIKI_SUMMARY_URL):
+                title = urllib.parse.unquote(url[len(server.WIKI_SUMMARY_URL):])
+                page = WIKI_PAGES.get(title)
+                if page is not None:
+                    return 200, json.dumps(page, ensure_ascii=False).encode("utf-8")
+                return 404, b""
+            if url.startswith(server.WIKI_SEARCH_URL):
+                return 200, json.dumps({"query": {"search": []}}, ensure_ascii=False).encode("utf-8")
+            return 404, b""
+
+        app_wiki = server.create_app(data_dir=str(data_dir), wiki_fallback=True, wiki_fetcher=fake_wiki_fetch)
+        wclient = app_wiki.test_client()
+        wstore = app_wiki.config["STORE"]
+        wh = jget(wclient.get("/health"))
+        wr = jget(wclient.get("/"))
+        check(
+            wh.get("version") == "2.2.0" and wh.get("oov_fallback") is True and wh.get("wiki_fallback") is True
+            and wr.get("wiki_fallback") is True and "wiki" in wr.get("oov_methods", []),
+            f"위키 앱 /health·/ 표시: {wh} / {wr.get('oov_methods')}",
+        )
+        # v2.1.0 과 같은 비활성 앱에서의 기준 점수
+        app_old = server.create_app(data_dir=str(data_dir), wiki_fallback=False)
+        old_pair = jget(app_old.test_client().get("/api/similarity", query_string={"a": "뉴진스", "b": "아이돌"}))
+        check(
+            old_pair["resolve_method"] == {"a": "fallback", "b": "exact"} and old_pair["score"] <= 20,
+            f"위키 비활성(구 v2.1.0): 뉴진스↔아이돌 fallback 점수 {old_pair['score']}",
+        )
+        # 3) 위키 요약으로 뉴진스 ↔ 아이돌 점수 상승
+        r = wclient.get("/api/similarity", query_string={"a": "뉴진스", "b": "아이돌"})
+        new_pair = jget(r)
+        check(
+            r.status_code == 200 and new_pair["resolve_method"] == {"a": "wiki", "b": "exact"}
+            and new_pair["exists"] == {"a": False, "b": True} and new_pair["missing"] == ["뉴진스"]
+            and new_pair["approx"] is True and new_pair["resolved"] == {"a": True, "b": True},
+            f"OOV 뉴진스 → method wiki, approx true, exists/missing 그대로: {new_pair['resolve_method']}",
+        )
+        check(
+            new_pair["score"] >= 80 and new_pair["score"] > old_pair["score"] + 40,
+            f"뉴진스↔아이돌 점수 상승: v2.1.0 {old_pair['score']} → v2.2.0 {new_pair['score']} (cosine {new_pair['cosine']})",
+        )
+        check(
+            new_pair["cosine"] is not None and new_pair["score"] == server.cosine_to_score(new_pair["cosine"]),
+            f"wiki 점수 보정 곡선 일치: cosine {new_pair['cosine']} → {new_pair['score']}",
+        )
+        wp = new_pair["parts"]["a"]
+        check(
+            1 <= len(wp) <= 5 and wp[0] in ("대한민국", "그룹", "걸그룹")
+            and "걸그룹" in wp and "아이돌" in wp and new_pair["parts"]["b"] == []
+            and all(p in words for p in wp),
+            f"wiki parts는 실제 조합 키워드 최대 5개: {wp}",
+        )
+        check(
+            len(wiki_fetch_log) >= 1
+            and wiki_fetch_log[0][0] == server.WIKI_SUMMARY_URL + urllib.parse.quote("뉴진스", safe="")
+            and "%EB%89%B4%EC%A7%84%EC%8A%A4" in wiki_fetch_log[0][0]
+            and 0 < wiki_fetch_log[0][1] <= 2.0,
+            f"위키 요약 URL urlencoded · 타임아웃 ≤ 2.0s: {wiki_fetch_log[0]}",
+        )
+        # 4) 캐시 적중 — 같은 단어 재질의는 위키 API 재호출 없음
+        calls_after_first = len(wiki_fetch_log)
+        again = jget(wclient.get("/api/similarity", query_string={"a": "뉴진스", "b": "아이돌"}))
+        check(
+            len(wiki_fetch_log) == calls_after_first and again["score"] == new_pair["score"]
+            and again["resolve_method"]["a"] == "wiki" and again["parts"]["a"] == wp,
+            f"같은 단어 재질의 → 캐시 적중(위키 API {calls_after_first}회 그대로, 점수 {again['score']})",
+        )
+        wentry = wstore._wiki_cache.get("뉴진스")
+        check(
+            wentry is not None and wentry["status"] == "hit" and wentry["expires"] - time.monotonic() > 5000,
+            "위키 성공 캐시 항목 저장(LRU)",
+        )
+        near_wiki = jget(wclient.get("/api/nearest", query_string={"word": "뉴진스", "k": 3}))
+        check(
+            near_wiki["ok"] is True and near_wiki["approx"] is True and near_wiki["resolve_method"] == "wiki"
+            and near_wiki["parts"] == wp and near_wiki["neighbors"][0]["word"] in WIKI_DICT,
+            f"OOV 뉴진스 nearest → wiki 벡터로 이운 계산: {near_wiki['neighbors'][0]['word']} {near_wiki['neighbors'][0]['score']}",
+        )
+        # 5) 404 → 기존 subword 폴백 + 음수 캐시 TTL
+        wiki_fetch_log.clear()
+        r404 = jget(wclient.get("/api/similarity", query_string={"a": "에어프라이어", "b": "튀김"}))
+        check(
+            r404["resolve_method"] == {"a": "subword", "b": "exact"}
+            and r404["parts"]["a"] == ["에어", "프라이어"] and r404["approx"] is True
+            and r404["score"] == oov_sub["score"],
+            f"위키 404 → subword 폴백(점수 v2.1.0과 동일 {r404['score']}): {r404['resolve_method']}",
+        )
+        neg = wstore._wiki_cache.get("에어프라이어")
+        check(
+            neg is not None and neg["status"] == "miss"
+            and 0 < neg["expires"] - time.monotonic() <= server.WIKI_NEG_TTL_SECONDS + 1,
+            f"위키 404 음수 캐시 TTL 저장: {neg['expires'] - time.monotonic():.0f}s 남음",
+        )
+        calls_404 = len(wiki_fetch_log)
+        r404_again = jget(wclient.get("/api/similarity", query_string={"a": "에어프라이어", "b": "튀김"}))
+        check(
+            len(wiki_fetch_log) == calls_404 and r404_again["score"] == r404["score"],
+            "404 음수 캐시 재질의 → 위키 재호출 없음",
+        )
+        # 6) 타임아웃 예외 → subword 폴백 (fail-open)
+        timeout_calls: list[str] = []
+
+        def timeout_fetch(url, timeout):
+            timeout_calls.append(url)
+            raise TimeoutError("mock wiki timeout")
+
+        app_timeout = server.create_app(data_dir=str(data_dir), wiki_fallback=True, wiki_fetcher=timeout_fetch)
+        tpair = jget(app_timeout.test_client().get("/api/similarity", query_string={"a": "키위주스", "b": "키위"}))
+        check(
+            tpair["resolve_method"] == {"a": "subword", "b": "exact"}
+            and tpair["parts"]["a"] == ["키위", "주스"] and tpair["approx"] is True
+            and len(timeout_calls) >= 1,
+            f"위키 타임아웃 예외 → 예외 없이 subword 폴백: {tpair['resolve_method']} {tpair['score']}점",
+        )
+        # 7) 404 → MediaWiki search 1회 → 제목 유사도 일치 시만 요약 재조회
+        search_log: list[str] = []
+
+        def search_fetch(url, timeout):
+            search_log.append(url)
+            if url.startswith(server.WIKI_SUMMARY_URL):
+                title = urllib.parse.unquote(url[len(server.WIKI_SUMMARY_URL):])
+                if title == "뉴진스":
+                    return 404, b""
+                if title == "뉴진스 (아이돌)":
+                    page = {"title": "뉴진스 (아이돌)", "description": "대한민국의 걸 그룹",
+                            "extract": "뉴진스는 대한민국의 걸그룹이다."}
+                    return 200, json.dumps(page, ensure_ascii=False).encode("utf-8")
+            if url.startswith(server.WIKI_SEARCH_URL):
+                return 200, json.dumps({"query": {"search": [{"title": "뉴진스 (아이돌)"}]}}, ensure_ascii=False).encode("utf-8")
+            return 404, b""
+
+        app_search = server.create_app(data_dir=str(data_dir), wiki_fallback=True, wiki_fetcher=search_fetch)
+        spair = jget(app_search.test_client().get("/api/similarity", query_string={"a": "뉴진스", "b": "아이돌"}))
+        check(
+            spair["resolve_method"]["a"] == "wiki" and spair["score"] >= 80
+            and any("srsearch=" in u and "list=search" in u for u in search_log)
+            and any(urllib.parse.quote("뉴진스 (아이돌)", safe="") in u for u in search_log),
+            f"요약 404 → search 1회 → 제목 일치 시 요약 재조회: {spair['score']}점",
+        )
+
+        def search_mismatch(url, timeout):
+            if url.startswith(server.WIKI_SEARCH_URL):
+                return 200, json.dumps({"query": {"search": [{"title": "뉴욕"}]}}, ensure_ascii=False).encode("utf-8")
+            return 404, b""
+
+        app_mis = server.create_app(data_dir=str(data_dir), wiki_fallback=True, wiki_fetcher=search_mismatch)
+        mres = jget(app_mis.test_client().get("/api/similarity", query_string={"a": "뉴진스", "b": "아이돌"}))
+        check(
+            mres["resolve_method"]["a"] == "fallback" and mres["score"] <= 20,
+            f"검색 제목이 단어와 전혀 다르면 무시하고 기존 폴백 유지: {mres['resolve_method']} {mres['score']}점",
+        )
+        # 8) WIKI_FALLBACK=0 → 미호출 · 비활성 표시, 기본값은 켜짐
+        no_calls: list[str] = []
+
+        def never_fetch(url, timeout):
+            no_calls.append(url)
+            raise AssertionError("WIKI_FALLBACK=0 인데 위키를 호출함")
+
+        os.environ["WIKI_FALLBACK"] = "0"
+        try:
+            app_off = server.create_app(data_dir=str(data_dir), wiki_fetcher=never_fetch)
+            off_client = app_off.test_client()
+            off_health = jget(off_client.get("/health"))
+            off_root = jget(off_client.get("/"))
+            off_pair = jget(off_client.get("/api/similarity", query_string={"a": "뉴진스", "b": "아이돌"}))
+            check(
+                app_off.config["WIKI_FALLBACK"] is False and off_health.get("wiki_fallback") is False
+                and off_root.get("wiki_fallback") is False,
+                "WIKI_FALLBACK=0 → /health·/ wiki_fallback false",
+            )
+            check(
+                off_pair["resolve_method"] == {"a": "fallback", "b": "exact"} and len(no_calls) == 0,
+                "WIKI_FALLBACK=0 이면 위키 API 미호출 · 기존 폴백 경로",
+            )
+        finally:
+            os.environ.pop("WIKI_FALLBACK", None)
+        app_default = server.create_app(data_dir=str(data_dir), load_now=False)
+        check(app_default.config["WIKI_FALLBACK"] is True, "WIKI_FALLBACK 미설정 시 기본 켜짐(1)")
+        # 9) LRU 캐시 최대 512개
+        app_lru = server.create_app(data_dir=str(data_dir), wiki_fallback=True, wiki_fetcher=lambda url, timeout: (404, b""))
+        lru_store = app_lru.config["STORE"]
+        for i in range(server.WIKI_CACHE_MAX + 5):
+            lru_store._resolve_via_wiki(f"없는위키단어{i}")
+        check(
+            len(lru_store._wiki_cache) == server.WIKI_CACHE_MAX
+            and "없는위키단어0" not in lru_store._wiki_cache
+            and f"없는위키단어{server.WIKI_CACHE_MAX + 4}" in lru_store._wiki_cache,
+            f"위키 캐시 LRU 최대 {server.WIKI_CACHE_MAX}개 유지(가장 오래된 항목 제거)",
+        )
+        # 10) 위키 HTTP 요청: User-Agent 기능 기반 · 타임아웃 전달 · urlencoded
+        captured_ua: dict = {}
+
+        class _FakeWikiResponse:
+            status = 200
+            def __init__(self, payload):
+                self._payload = payload
+            def read(self, n=-1):
+                return self._payload
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            captured_ua["url"] = req.full_url
+            headers_lower = {str(k).lower(): v for k, v in req.header_items()}
+            captured_ua["ua"] = headers_lower.get("user-agent")
+            captured_ua["timeout"] = timeout
+            payload = {"title": "뉴진스", "description": "대한민국의 걸그룹", "extract": "뉴진스는 걸그룹이다."}
+            return _FakeWikiResponse(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+        real_urlopen = server.urllib.request.urlopen
+        server.urllib.request.urlopen = fake_urlopen
+        try:
+            wstatus, wbody = real_wiki_http_get(server.WIKI_SUMMARY_URL + urllib.parse.quote("뉴진스", safe=""), 1.5)
+        finally:
+            server.urllib.request.urlopen = real_urlopen
+        check(
+            wstatus == 200 and wbody
+            and captured_ua.get("ua") == server.WIKI_USER_AGENT
+            and captured_ua.get("ua", "").startswith("HiddenWordSimilarityServer/2.2")
+            and "pickle" not in captured_ua.get("ua", "").lower()
+            and captured_ua.get("timeout") == 1.5,
+            f"위키 HTTP User-Agent/타임아웃: {captured_ua.get('ua')} · timeout {captured_ua.get('timeout')}s",
+        )
+        check(
+            captured_ua.get("url", "").endswith(urllib.parse.quote("뉴진스", safe=""))
+            and "%EB%89%B4%EC%A7%84%EC%8A%A4" in captured_ua.get("url", ""),
+            f"위키 요약 URL 한글 urlencoded: {captured_ua.get('url')}",
+        )
+        # 위키 앱의 뒤따르는 기존 테스트를 위해 기본 mock 으로 복귀(이미 전역 패치 상태)
+        check(server.wiki_http_get is _default_wiki_404, "기존 OOV 테스트용 기본 404 mock 유지")
 
         # /api/nearest
         r = client.get("/api/nearest", query_string={"word": "사과", "k": 3})
@@ -884,7 +1160,7 @@ def main() -> int:
                 f"(RssAnon {mem_mb.get('RssAnon')} / RssFile {mem_mb.get('RssFile')})"
             )
             check(info["health"].get("words") == BENCH_N and info["health"].get("dims") == BENCH_DIM and info["health"].get("dtype") == "float16", "벤치마크 /health: 300,000단어 · 300차원 · float16")
-            check(info["health"].get("version") == "2.1.0" and info["health"].get("oov_fallback") is True, "벤치마크 /health: version 2.1.0 · oov_fallback true")
+            check(info["health"].get("version") == "2.2.0" and info["health"].get("oov_fallback") is True and info["health"].get("wiki_fallback") is True, "벤치마크 /health: version 2.2.0 · oov_fallback/wiki_fallback true")
             check(info["oov"]["status"] == 200 and info["oov"]["approx"] is True and 0 <= info["oov"]["score"] <= 100, f"벤치마크 OOV similarity 200 + approx: {info['oov']}")
             check(info["vectors_type"] == "memmap" and info["dtype"] == "float16", "벤치마크 서버도 float16 vectors.npy 를 memmap 으로 보관")
             check(info["sim_status"] == 200 and info["sim_cosine"] is not None, "벤치마크 similarity 200")

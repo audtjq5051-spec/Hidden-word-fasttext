@@ -31,5 +31,7 @@ services:
         value: "*"          # 미니앱 웹 출처(들)만 허용하려면 쉼표로 구분해 적는다
       - key: LOG_LEVEL
         value: INFO
+      - key: WIKI_FALLBACK
+        value: "1"          # OOV 한국어 위키백과 요약 보강 (0 이면 비활성화)
       - key: API_KEY
         sync: false         # 대시보드에서 직접 입력 (비워 두면 인증 없음)

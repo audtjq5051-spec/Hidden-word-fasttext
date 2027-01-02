@@ -268,6 +268,14 @@ curl "http://localhost:8080/api/word/사과?key=$API_KEY"
 - 특정 출처만 허용하려면 쉼표로: `ALLOWED_ORIGINS=https://hidden-word.example.com,https://pickle.example.com`
 - `OPTIONS` preflight 는 인증 없이 `204` 로 응답합니다.
 
+### 5-11. OOV 위키백과 요약 보강 (v2.2.0)
+
+- 사전에 정확히 있는 단어(`store.index`)는 **기존 그대로** `method: "exact"`, `approx: false` — 위키백과 API 를 부르지 않고 지연 0ms 입니다.
+- 30만 단어 밖의 **OOV 단어에 한해** 한국어 위키백과 요약(description + extract 앞 1~2문장)에서 사전 단어 키워드(2~6글자, 조사·어미·불용어 제거)를 뽑아 상위 10~20개의 벡터를 가중 평균합니다 (`method: "wiki"`, `approx: true`, `parts` 에 핵심 키워드 최대 5개).
+- 요청 타임아웃 약 2.0초 · 전체 예산 3.5초, 실패/타임아웃/유효 토큰 부족 시 예외 없이 기존 `subword → syllable → fallback` 로 폴백합니다(fail-open).
+- 성공 결과는 메모리 LRU(최대 512개), 실패·미존재는 음수 캐시(TTL 10분)에 보관해 같은 단어 재질의 시 0ms 에 응답합니다.
+- `WIKI_FALLBACK` 환경변수: 기본 `"1"`(켬), `"0"`이면 비활성화. `/health` 와 `/` 응답의 `wiki_fallback` 필드로 현재 상태를 확인할 수 있습니다.
+
 ---
 
 ## 6. 배포하기
@@ -437,7 +445,7 @@ cd hidden-word-fasttext-server
 python3 test_server.py
 ```
 
-- 큰 다운로드 없이 **합성 미니 벡터(16차원·61단어, 형용사 8개 포함)** 로 `prepare_vectors.py` → `server.py` 전체를 검증합니다(137개 검사). 이어서 **300,000 × 300 float16 합성 파일**을 별도 자식 프로세스로 만들어 서버를 띄우고 `/health`·`similarity`·`nearest`·`hint`·`candidates` 를 호출한 뒤 최대 RSS(VmHWM)를 재는 메모리 벤치마크를 돌립니다(450 MB 미만인지 검사 — 실측 약 297 MB).
+- 큰 다운로드 없이 **합성 미니 벡터(16차원·76단어, 형용사 8개 포함)** 로 `prepare_vectors.py` → `server.py` 전체를 검증합니다(196개 검사, v2.2.0 mock 위키백과 보강 포함). 이어서 **300,000 × 300 float16 합성 파일**을 별도 자식 프로세스로 만들어 서버를 띄우고 `/health`·`similarity`·`nearest`·`hint`·`candidates` 를 호출한 뒤 최대 RSS(VmHWM)를 재는 메모리 벤치마크를 돌립니다(450 MB 미만인지 검사 — 실측 약 297 MB).
 - 확인 항목: 헤더/필터/중복/12글자 경계/정규화/**형용사 8개 통과**/**float16 vs float64 코사인 오차 < 0.002**/**mmap_mode='r' 읽기**/**chunked nearest == 전체 행렬 스캔(1 ulp 이내) & API 결과 동일**/`--max-words`/`--min-words`/`--dim`, `/health`(dtype 포함), `/api/word`, `/api/similarity`(같은 단어=100, 대칭성, 범위 0~100, OOV, 400), `/api/nearest`, `/api/candidates`, `/api/hint`(구간 내, exclude, 404 안내, 전략), `API_KEY`(401/200, 3가지 전달법, `/health` 공개), CORS·출처 제한, 404/405, 벡터 없음 503, 예전 vectors.npz 만 있을 때 안내, `SCAN_CHUNK_ROWS` 환경변수, 메모리 벤치마크.
 - 실제 데이터로는: `python3 prepare_vectors.py --max-words 5000` (빠른 확인용) 후 `python3 server.py` 를 띄워 아래 curl 로 눈으로 확인하세요.
 
@@ -462,7 +470,7 @@ curl -s -G http://localhost:8080/api/hint --data-urlencode "secret=사과" --dat
 | `--dim` 불일치 오류 | `cc.ko.300` 은 300차원입니다. 다른 벡터 파일이면 `--dim 0` 으로 헤더 값을 쓰게 하세요. |
 | 메모리 부족(OOM, 512 MB 미만) | 300,000단어 기준 상주(익명) ~80 MB + mmap 페이지 캐시(~190 MB, 압박 시 회수됨) → 순간 최대 약 300 MB 입니다. 512 MB 권장. 워커는 반드시 **1개**(-w 1)로 두세요 — 워커마다 스캔 버퍼(19 MiB)와 단어 인덱스를 따로 가집니다. `SCAN_CHUNK_ROWS` 를 줄이면 순간 메모리를 더 낮출 수 있습니다(기본 16384). |
 | 첫 요청이 느림 | 서버(무료 Render 등)가 잠들었다가 깨어나는 중이거나 벡터 첫 로딩(1초 미만)입니다. 몇 초 뒤 다시 호출하세요. |
-| 사전에 단어가 없다고 나옴(OOV) | 상위 300,000단어 밖이거나, 한글 음절만으로 되지 않은 단어(영문·숫자·기호·띄어쓰기 포함, 13글자 이상)입니다. 비밀 단어는 `/api/candidates` 로 고르거나 미니앱의 검증된 명사 목록을 쓰는 것이 안전합니다. |
+| 사전에 단어가 없다고 나옴(OOV) | 상위 300,000단어 밖이거나, 한글 음절만으로 되지 않은 단어(영문·숫자·기호·띄어쓰기 포함, 13글자 이상)입니다. v2.2.0 부터는 OOV 도 위키백과 요약 보강(`method: "wiki"`) → `subword` → `syllable` → `fallback` 순으로 점수가 나옵니다. 비밀 단어는 `/api/candidates` 로 고르거나 미니앱의 검증된 명사 목록을 쓰는 것이 안전합니다. |
 | CORS 오류(브라우저) | `ALLOWED_ORIGINS` 에 미니앱을 여는 출처(스킴+호스트)를 추가하세요. 기본 `*` 이면 문제 없습니다. |
 | 점수가 너무 짜다/후하다 | `server.py` 의 `SCORE_ANCHORS` 표만 조정하면 됩니다(5-7 참고). |
 | Docker 이미지에 벡터가 안 보임 | `.dockerignore` 에 `data/` 가 있습니다. 마운트(`-v ./data:/app/data`)하거나 `BUILD_VECTORS=1` 로 빌드하세요. |
